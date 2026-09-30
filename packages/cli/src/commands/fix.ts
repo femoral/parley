@@ -15,6 +15,8 @@ interface FixAck {
   parent_task_id: string | null;
   attempt: number;
   resumed: boolean;
+  /** A recreated parent workspace cannot safely resume its vendor session. */
+  resume_skipped_reason?: string;
   /** Multi-live most-recent fallback (#280); printed on stderr, not stdout JSON. */
   warning?: string;
 }
@@ -116,6 +118,9 @@ export async function runFix(ctx: CliContext, args: string[]): Promise<number> {
   // Binding fallback warning (#280): stderr only — leave success stdout shape intact.
   if (typeof ack.warning === "string" && ack.warning !== "") {
     ctx.stderr(`warning: ${ack.warning}\n`);
+  }
+  if (ack.resume_skipped_reason !== undefined) {
+    ctx.stderr(`note: running a fresh fix attempt; resume skipped because ${ack.resume_skipped_reason}.\n`);
   }
   const { warning: _warning, ...stdoutAck } = ack;
   printJson(ctx, stdoutAck);

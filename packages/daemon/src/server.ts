@@ -2962,6 +2962,9 @@ function handleFix(
       parent_task_id: task.parent_task_id,
       attempt: task.attempt,
       resumed: task.resumed === 1,
+      ...(task.resume_skipped_reason !== undefined
+        ? { resume_skipped_reason: task.resume_skipped_reason }
+        : {}),
       ...(bindingWarning !== null ? { warning: bindingWarning } : {}),
     });
   } catch (err) {

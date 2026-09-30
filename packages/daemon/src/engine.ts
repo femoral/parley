@@ -1940,15 +1940,16 @@ export class TaskEngine {
    *
    * Resume path is gated by `retry.max` (project, default 1 — count of
    * `resumed=true` in the chain) and a reattempt window (`retry.window` default
-   * 30m, `vendors.<id>.retryWindow` override). `--fresh` skips both gates,
-   * forces a blank session, and receives daemon-composed context.
+   * 30m, `vendors.<id>.retryWindow` override). `--fresh` or a recreated
+   * worktree skips both gates, uses a blank session, and receives
+   * daemon-composed context. Resume requires the original workspace (#407).
    *
    * Launch-template profiles never resume (#195 / ADR-0015): reattempts always
    * use fresh composition (same as `--fresh`), documented on the CLI surface.
    *
    * The work-domain `type` (#151) is inherited alongside size/difficulty.
    */
-  fix(request: FixRequest): TaskRow {
+  fix(request: FixRequest): TaskRow & { resume_skipped_reason?: string } {
     const parent = resolveTask(this.db, request.parentRef);
     if (!parent) {
       throw new DelegateError(`no such task: ${request.parentRef}`);
@@ -2017,27 +2018,7 @@ export class TaskEngine {
     // (#195 — templates never compose resume). Off (or missing session) still
     // creates a linked attempt with a blank session — lineage is independent.
     const resumeWanted = !fresh && readResumeEnabled(parent.repo ?? parent.cwd);
-    const canResume = resumeWanted && parent.session_id !== null;
-
-    if (canResume) {
-      // Budget is always enforced at enqueue (no phantom attempt row).
-      this.assertResumeBudget(parent);
-      // Reattempt-window freshness: if we would start immediately, validate
-      // now so the CLI still gets exit 8 without creating a row. If we would
-      // queue under a concurrency cap, defer to dequeue so wait time cannot
-      // itself cause a stale-session resume (#171).
-      const peek: TaskRow = {
-        ...parent,
-        id: "__peek__",
-        vendor,
-        profile: parent.profile,
-        state: "pending",
-        runner: parent.runner,
-      };
-      if (this.canAdmit(peek)) {
-        this.assertResumeWindow(parent, vendor);
-      }
-    }
+    let canResume = false;
 
     const id = nextTaskId(this.db);
     // Validate / recreate the inherited workspace before materializing context
@@ -2055,6 +2036,30 @@ export class TaskEngine {
       branch = resolved.branch;
       baseSha = resolved.baseSha;
       recreatedWorktree = resolved.recreated;
+      // Vendor sessions may stay bound to their original directory (#407).
+      // Recreated workspaces use the same blank-session path as --fresh.
+      canResume = resumeWanted && parent.session_id !== null && !recreatedWorktree;
+
+      if (canResume) {
+        // Budget is always enforced at enqueue (no phantom attempt row).
+        this.assertResumeBudget(parent);
+        // Reattempt-window freshness: if we would start immediately, validate
+        // now so the CLI still gets exit 8 without creating a row. If we would
+        // queue under a concurrency cap, defer to dequeue so wait time cannot
+        // itself cause a stale-session resume (#171).
+        const peek: TaskRow = {
+          ...parent,
+          id: "__peek__",
+          vendor,
+          profile: parent.profile,
+          state: "pending",
+          runner: parent.runner,
+        };
+        if (this.canAdmit(peek)) {
+          this.assertResumeWindow(parent, vendor);
+        }
+      }
+
       const brief = canResume
         ? request.prompt
         : composeFreshFixBody(collectAttemptChain(listTasks(this.db), parent.id), request.prompt);
@@ -2124,9 +2129,23 @@ export class TaskEngine {
       placement: this.inheritedPlacement(parent),
     });
 
+    const resumeSkippedReason =
+      resumeWanted && parent.session_id !== null && recreatedWorktree
+        ? "parent workspace was recreated at a new path"
+        : null;
+    if (resumeSkippedReason !== null) {
+      this.appendTaskDiag(
+        row.id,
+        `resume skipped: ${resumeSkippedReason}; running fresh`,
+      );
+    }
+
     // #312: same claim handoff as delegate (remote parents stay remote).
     this.dispatchClaim(row);
-    return getTask(this.db, row.id) ?? row;
+    return {
+      ...(getTask(this.db, row.id) ?? row),
+      ...(resumeSkippedReason !== null ? { resume_skipped_reason: resumeSkippedReason } : {}),
+    };
   }
 
   /**

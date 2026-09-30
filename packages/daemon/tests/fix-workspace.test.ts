@@ -2,7 +2,7 @@
  * #180 — fix after cleaned/missing worktree must recreate a real git checkout
  * (or fail fast), never spawn into a silently mkdir'd empty directory.
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,6 +12,7 @@ import { homePaths } from "@useparley/core";
 import { createAdapterRegistrySync } from "../src/adapters/index.js";
 import { getTask, openDatabase, updateTask, writeTaskState, type DatabaseHandle } from "../src/db.js";
 import { DelegateError, TaskEngine } from "../src/engine.js";
+import { parseLaunchCommands } from "../src/trace.js";
 import { makeGitRepo, withFakeAllowlist } from "./helpers.js";
 
 const FAKE_VENDOR_BIN = fileURLToPath(
@@ -21,6 +22,7 @@ const FAKE_VENDOR_BIN = fileURLToPath(
 let home: string;
 let db: DatabaseHandle;
 const scratch: string[] = [];
+const engines: TaskEngine[] = [];
 
 beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), "parley-fix-ws-"));
@@ -35,6 +37,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const eng of engines.splice(0)) eng.killChildren();
   try {
     db.close();
   } catch {
@@ -47,8 +50,11 @@ afterEach(() => {
   delete process.env.PARLEY_HOME;
 });
 
-function engine(): TaskEngine {
-  return new TaskEngine(db, homePaths(home), createAdapterRegistrySync(process.env));
+function engine(env: NodeJS.ProcessEnv = {}): TaskEngine {
+  const eng = new TaskEngine(db, homePaths(home), createAdapterRegistrySync({ ...process.env, ...env }));
+  eng.setHubPort(9);
+  engines.push(eng);
+  return eng;
 }
 
 function git(cwd: string, args: string[]): string {
@@ -65,7 +71,7 @@ function isGitCheckout(dir: string): boolean {
 }
 
 /** Seed a terminal worktree task that leaves dirt so auto-remove keeps the wt. */
-function delegateRetainedWorktree(eng: TaskEngine, repo: string): {
+function delegateRetainedWorktree(eng: TaskEngine, repo: string, vendor = "fake"): {
   taskId: string;
   worktree: string;
   branch: string;
@@ -85,7 +91,7 @@ function delegateRetainedWorktree(eng: TaskEngine, repo: string): {
   );
   const row = eng.delegate({
     prompt: "do the thing",
-    vendor: "fake",
+    vendor,
     profile: null,
     model: null,
     effort: null,
@@ -122,6 +128,36 @@ function delegateRetainedWorktree(eng: TaskEngine, repo: string): {
 }
 
 describe("fix workspace validation (#180)", () => {
+  it("runs fresh with composed context when a session's parent worktree was cleaned (#407)", () => {
+    const repo = makeGitRepo({ "README.md": "hi\n" });
+    scratch.push(repo);
+    const eng = engine();
+    const parent = delegateRetainedWorktree(eng, repo);
+    updateTask(db, parent.taskId, { session_id: "sess-parent" });
+    eng.clean(parent.taskId);
+
+    const fixed = eng.fix({
+      parentRef: parent.taskId,
+      prompt: "please fix the edge case",
+      orchestratorSessionId: "orch",
+    });
+
+    try {
+      expect(fixed.resumed).toBe(0);
+      expect(fixed.session_id).toBeNull();
+      expect(fixed.worktree).not.toBe(parent.worktree);
+      expect(fixed.branch).toBe(parent.branch);
+      expect(isGitCheckout(fixed.cwd!)).toBe(true);
+      const brief = fs.readFileSync(path.join(fixed.cwd!, ".parley/TASK.md"), "utf8");
+      expect(brief).toContain("## Original brief\n\ndo the thing");
+      expect(brief).toContain(`### Attempt 1 (${parent.taskId})`);
+      expect(brief).toContain("Report: done (outcome: success)");
+      expect(brief).toContain("## Fix request\n\nplease fix the edge case");
+    } finally {
+      eng.cancel(fixed.id);
+    }
+  });
+
   it("recreates a git checkout after clean + fix --fresh", () => {
     const repo = makeGitRepo({ "README.md": "hi\n" });
     scratch.push(repo);
@@ -164,19 +200,82 @@ describe("fix workspace validation (#180)", () => {
     scratch.push(repo);
     const eng = engine();
     const parent = delegateRetainedWorktree(eng, repo);
+    updateTask(db, parent.taskId, { session_id: "sess-parent" });
 
     const fixed = eng.fix({
       parentRef: parent.taskId,
       prompt: "please fix",
-      fresh: true,
       orchestratorSessionId: "orch",
     });
 
+    expect(fixed.resumed).toBe(1);
+    expect(fixed.session_id).toBe("sess-parent");
+    expect(fixed.resume_skipped_reason).toBeUndefined();
     expect(fixed.worktree).toBe(parent.worktree);
     expect(fixed.cwd).toBe(parent.worktree);
     expect(isGitCheckout(fixed.cwd!)).toBe(true);
 
     eng.cancel(fixed.id);
+  });
+
+  it.each([
+    { gate: "exhausted budget", retry: { max: 0 } },
+    { gate: "stale window", retry: { window: "0ms" } },
+  ])("skips the $gate when recreating the parent worktree (#407)", ({ retry }) => {
+    const repo = makeGitRepo({ "README.md": "hi\n" });
+    scratch.push(repo);
+    fs.mkdirSync(path.join(repo, ".parley"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".parley/config.json"), JSON.stringify({ resume: { enabled: true }, retry }));
+    const eng = engine();
+    const parent = delegateRetainedWorktree(eng, repo);
+    updateTask(db, parent.taskId, { session_id: "sess-parent", completed_at: "2000-01-01T00:00:00.000Z" });
+    eng.clean(parent.taskId);
+
+    const fixed = eng.fix({
+      parentRef: parent.taskId,
+      prompt: "please fix",
+      orchestratorSessionId: "orch",
+    });
+    expect(fixed.resumed).toBe(0);
+    expect(fixed.session_id).toBeNull();
+    expect(isGitCheckout(fixed.cwd!)).toBe(true);
+    eng.cancel(fixed.id);
+  });
+
+  it("launches a recreated Grok fix without -r <session> (golden argv, #407)", async () => {
+    // Only this stub is executed: inspect succeeds, then the child exits.
+    const bin = path.join(home, "grok-stub.mjs");
+    fs.writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv[2] === "inspect") {
+  console.log(JSON.stringify({ permissions: { loaded: 0, sources: [] } }));
+}
+`, { mode: 0o755 });
+    fs.writeFileSync(path.join(home, "parley.json"), JSON.stringify(withFakeAllowlist({
+      vendors: { grok: { models: { "grok-test": { efforts: [], default: true } } } },
+    })));
+    const repo = makeGitRepo({ "README.md": "hi\n" });
+    scratch.push(repo);
+    const eng = engine({ PARLEY_GROK_BIN: bin });
+    const parent = delegateRetainedWorktree(eng, repo, "grok");
+    updateTask(db, parent.taskId, { session_id: "sess-parent" });
+    eng.clean(parent.taskId, { force: true });
+
+    const fixed = eng.fix({
+      parentRef: parent.taskId,
+      prompt: "please fix",
+      orchestratorSessionId: "orch",
+    });
+    // Wait for the stub's exit so teardown cannot race the child streams.
+    await vi.waitFor(() => expect(getTask(db, fixed.id)!.state).toBe("failed"), { timeout: 10_000 });
+    const launches = parseLaunchCommands(getTask(db, fixed.id)!.launch_command);
+    expect(launches).toHaveLength(1);
+    expect(launches[0]!.argv).toEqual([
+      bin, "-p", "<prompt>", "--output-format", "streaming-json",
+      "--no-auto-update", "--always-approve", "--cwd", fixed.cwd,
+      "-m", "grok-test",
+    ]);
+    expect(launches[0]!.argv).not.toContain("-r");
+    expect(launches[0]!.argv).not.toContain("sess-parent");
   });
 
   it("fails fast when a --cwd task's directory is gone", () => {

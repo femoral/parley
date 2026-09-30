@@ -8,6 +8,7 @@ import path from "node:path";
 import {
   cleanupHome,
   makeHome,
+  makeGitRepo,
   makeTaskDir,
   runCli,
   testFakeVendor,
@@ -120,6 +121,51 @@ async function completeDelegate(
 }
 
 describe("parley fix — attempt chains (#152)", () => {
+  it.each([false, true])("runs fresh after clean and reports it with --json=%s (#407)", async (json) => {
+    const repo = makeGitRepo([
+      { emit: { type: "session", session_id: "sess-parent" } },
+      { write_file: { path: "keep.txt", contents: "retained" } },
+      { submit_report: REPORT },
+    ]);
+    taskDirs.push(repo);
+    const parentId = await completeDelegate(
+      ["delegate", "-v", "fake", "original brief"],
+      { cwd: repo },
+    );
+    const parent = JSON.parse(
+      (await runCli(["status", parentId, "--json"], home)).stdout,
+    ) as { worktree: string; session_id: string };
+    expect(parent.session_id).toBe("sess-parent");
+    expect(fs.existsSync(parent.worktree)).toBe(true);
+    const clean = await runCli(["clean", "--force", parentId], home);
+    expect(clean.code, clean.stderr).toBe(0);
+    expect(fs.existsSync(parent.worktree)).toBe(false);
+
+    const fix = await runCli(["fix", ...(json ? ["--json"] : []), parentId, "fix the edge case"], home);
+    expect(fix.code, fix.stderr).toBe(0);
+    const ack = JSON.parse(fix.stdout) as { task_id: string; resumed: boolean; resume_skipped_reason: string };
+    expect(ack.resumed).toBe(false);
+    expect(ack.resume_skipped_reason).toBe("parent workspace was recreated at a new path");
+    expect(fix.stderr).toContain("fresh");
+    expect(fix.stderr).toContain("parent workspace was recreated at a new path");
+    await waitForState(home, ack.task_id, "completed");
+    const fixed = JSON.parse(
+      (await runCli(["status", ack.task_id, "--json"], home)).stdout,
+    ) as { worktree: string; resumed: boolean };
+    expect(fixed.resumed).toBe(false);
+    expect(fixed.worktree).not.toBe(parent.worktree);
+    const brief = fs.readFileSync(path.join(fixed.worktree, ".parley/TASK.md"), "utf8");
+    expect(brief).toContain("## Original brief\n\noriginal brief");
+    expect(brief).toContain(`### Attempt 1 (${parentId})`);
+    expect(brief).toContain("Report: did the thing (outcome: success)");
+    expect(brief).toContain("## Fix request\n\nfix the edge case");
+    const logs = path.join(home, "tasks", ack.task_id);
+    expect(fs.readFileSync(path.join(logs, "vendor.jsonl"), "utf8")).not.toContain('"type":"resumed"');
+    expect(fs.readFileSync(path.join(logs, "diag.log"), "utf8")).toContain(
+      "resume skipped: parent workspace was recreated at a new path; running fresh",
+    );
+  });
+
   it("creates a linked attempt row; first delegations are attempt 1", async () => {
     const cwd = taskDir(firstAttemptActions(), fixResumeActions());
     const parentId = await completeDelegate([
