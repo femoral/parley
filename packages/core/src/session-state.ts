@@ -141,8 +141,9 @@ function parsePid(value: unknown): number | null {
 }
 
 /**
- * Read and validate a session-state file. Missing / unreadable / malformed
+ * Read and validate a session-state file. Missing / empty / unreadable / malformed
  * JSON / schema-invalid payloads return null (never throw).
+ * Empty or whitespace-only files are absent and emit no note.
  */
 export function readSessionState(
   filePath: string,
@@ -156,6 +157,7 @@ export function readSessionState(
     note?.(`session-state: unreadable ${filePath}: ${errMessage(err)}`);
     return null;
   }
+  if (raw.trim() === "") return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -171,8 +173,9 @@ export function readSessionState(
 }
 
 /**
- * Atomically write a session-state file (write-temp + rename). Creates parent
- * directories. Throws on I/O failure so plugins surface write errors.
+ * Atomically and durably write a session-state file. Flushes temp data before
+ * rename, then the parent directory where supported. Creates parent directories.
+ * Throws on I/O failure so plugins surface write errors.
  */
 export function writeSessionState(filePath: string, state: SessionState): void {
   const dir = path.dirname(filePath);
@@ -180,13 +183,41 @@ export function writeSessionState(filePath: string, state: SessionState): void {
   const body = `${JSON.stringify(state, null, 2)}\n`;
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   try {
-    fs.writeFileSync(tmp, body, "utf8");
+    const fd = fs.openSync(tmp, "w");
+    try {
+      fs.writeFileSync(fd, body, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, filePath);
+    syncSessionStateDirectory(dir);
   } catch (err) {
     try {
       fs.unlinkSync(tmp);
     } catch {
       /* best-effort cleanup */
+    }
+    throw err;
+  }
+}
+
+/** Directory fsync is unavailable on some platforms/filesystems. */
+function syncSessionStateDirectory(dir: string): void {
+  try {
+    const fd = fs.openSync(dir, "r");
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (
+      code === "EINVAL" || code === "ENOTSUP" || code === "EOPNOTSUPP" ||
+      code === "EISDIR" || (process.platform === "win32" && code === "EPERM")
+    ) {
+      return;
     }
     throw err;
   }

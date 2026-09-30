@@ -220,6 +220,31 @@ describe("recordSessionState skip-if-unchanged", () => {
 });
 
 describe("recordSessionState invalid / tolerant inputs", () => {
+  it("replaces an empty previous file with complete session state", () => {
+    const home = tmpHome();
+    const file = sessionStatePath(home, "codex", "sess-1");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "");
+
+    const result = recordSessionState(
+      baseObs({ model: "recovered", effort: "high", start_time: "token" }),
+      { parleyHome: home, now: () => new Date("2026-07-20T10:00:00.000Z") },
+    );
+    const expected: SessionState = {
+      harness: "codex",
+      harness_session_id: "sess-1",
+      model: "recovered",
+      effort: "high",
+      pid: 100,
+      start_time: "token",
+      started_at: "2026-07-20T10:00:00.000Z",
+      updated_at: "2026-07-20T10:00:00.000Z",
+    };
+
+    expect(result).toEqual({ previous: null, written: true, state: expected });
+    expect(readSessionState(file)).toEqual(expected);
+  });
+
   it("returns null for invalid session id or pid without throwing", () => {
     const home = tmpHome();
     expect(

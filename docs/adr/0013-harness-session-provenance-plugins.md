@@ -77,9 +77,19 @@ Rather than leave those harnesses partial, the maintainer decided:
 - **Schema**: `{ harness, harness_session_id, model, effort, pid, started_at,
   updated_at }`. `model`/`effort` are nullable (honest unknown); `pid` is the
   harness process id so parley can match the file to a caller. Writes are
-  atomic (write-temp + rename); later hook events may re-write the file as the
+  atomic and crash-durable: write-temp + fsync the temp file + rename, then
+  fsync the parent directory where supported (unsupported-operation errors
+  are ignored; real I/O errors propagate). Flushing data before rename avoids
+  a surviving rename with empty contents after a crash on filesystems with
+  delayed allocation (#403). Later hook events may re-write the file as the
   harness's own records fill in (lazy completion) or values change
   (model/effort switch mid-session).
+- **Empty state is absent**: zero-length or whitespace-only state files
+  return no state and emit no note, so existing crash remnants are harmless
+  during scans and the recorder's next write replaces them. Non-empty
+  malformed JSON and schema-invalid JSON still emit their existing notes.
+  This does not change which hook events may create state: Claude's
+  post-start events still require existing parseable state.
 - **Resolution gains a middle tier**: env > **session-state file** > unknown
   (for harness/model/effort), and env > flag > state file > ancestry for the
   session id. Matching without env vars uses process ancestry: the caller's
