@@ -265,13 +265,15 @@ function grokMcpDiagnostics(inspect: Record<string, unknown>): string[] {
   // Inspect cannot accept --trust (grok 1.0.41); projectTrusted=false is
   // expected for fresh task directories and says nothing about the child.
   const servers = inspect.mcpServers;
+  // A parley entry settles it; odd entries from other sources beside it are
+  // not worth a shape warning.
+  if (Array.isArray(servers) && servers.some((server) => asRecord(server)?.name === "parley")) return [];
   if (!Array.isArray(servers) || servers.some((server) => typeof asRecord(server)?.name !== "string")) {
     return [
       `${VENDOR_DIAG_PREFIX} mcp_probe unrecognized mcpServers shape — ` +
       "project config discovery could not be checked",
     ];
   }
-  if (servers.some((server) => asRecord(server)?.name === "parley")) return [];
   return [
     `${VENDOR_DIAG_PREFIX} mcp_probe missing parley server — ` +
     "submit_report and ask_orchestrator may be unavailable; check " +

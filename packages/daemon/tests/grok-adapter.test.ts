@@ -775,6 +775,17 @@ fi`);
     ]);
   });
 
+  it("does not flag odd entries beside a parley server (#408)", async () => {
+    const bin = inspectStub(JSON.stringify({
+      permissions: { loaded: 0 },
+      mcpServers: [{ transport: "http" }, { name: "parley", transport: "http" }],
+    }));
+    const plan = await createGrokAdapter({ PARLEY_GROK_BIN: bin }).prepare(
+      spec({ cwd: probeCwd() }), HUB,
+    );
+    expect(plan.diagnostics).toEqual([]);
+  });
+
   it.each([
     { name: "absent field", mcpServers: undefined },
     { name: "null", mcpServers: null },
