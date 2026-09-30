@@ -3027,6 +3027,11 @@ export class TaskEngine {
     try {
       // Reuse cancel/stall's bounded group stop, including survivor diagnostics.
       await this.stopChild(taskId);
+    } catch (err) {
+      // Still complete: the child's close may already have deferred to this
+      // fallback, so bailing out here would leave the task running forever.
+      // A surviving group stays persisted and keeps blocking fix.
+      this.appendTaskDiag(taskId, `report fallback stop could not be verified: ${errorMessage(err)}`);
     } finally {
       this.reportFallbackStops.delete(taskId);
     }

@@ -131,6 +131,24 @@ it("report fallback waits for workers before completing and permits a non-overla
   await eng.cancel(fixed.id);
 });
 
+it("report fallback still completes when its group stop throws (#410)", async () => {
+  process.env.PARLEY_REPORT_ACCEPTED_FALLBACK_MS = "50";
+  const eng = engine();
+  const task = await delegate(eng);
+  const stop = vi.spyOn(eng as unknown as { stopChild: (id: string) => Promise<void> }, "stopChild")
+    .mockRejectedValueOnce(new Error("group stop exploded"));
+  try {
+    const report = { summary: "accepted result", outcome: "success", files_changed: [] };
+    expect(eng.submitReport(task.row.id, report)).toBeNull();
+    await waitFor(() => getTask(db, task.row.id)!.state === "completed");
+    expect(JSON.parse(getTask(db, task.row.id)!.report!)).toEqual(report);
+    const diag = fs.readFileSync(path.join(home, "tasks", task.row.id, "diag.log"), "utf8");
+    expect(diag).toContain("report fallback stop could not be verified: group stop exploded");
+  } finally {
+    stop.mockRestore();
+  }
+});
+
 it("report fallback escalates a SIGTERM-resistant vendor and completes within the stop deadline (#410)", async () => {
   process.env.PARLEY_REPORT_ACCEPTED_FALLBACK_MS = "50";
   const eng = engine();

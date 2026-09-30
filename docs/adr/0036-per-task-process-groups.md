@@ -1,6 +1,6 @@
 # ADR-0036: Per-task process groups contain vendor workers
 
-**Status**: accepted · **Date**: 2026-09-29 · **Decided**: [#405](https://github.com/femoral/parley/issues/405)
+**Status**: accepted, **amended by ADR-0039 (#410)** · **Date**: 2026-09-29 · **Decided**: [#405](https://github.com/femoral/parley/issues/405)
 
 ## Context
 

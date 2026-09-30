@@ -40,8 +40,9 @@ human/agent driving parley is the **orchestrator**.
   block any fresh or resumed `fix` in the attempt chain until they exit
   (ADR-0039).
 - **Cancelled task** — a task stopped by the orchestrator whose process group
-  is empty, or whose surviving members were reported. Survivors block workspace
-  reuse by `fix` until they exit (ADR-0036).
+  is empty, or whose surviving members were reported. Survivors block any
+  fresh or resumed `fix` in the attempt chain until they exit (ADR-0036,
+  ADR-0039).
 - **Actionable state** — a state demanding orchestrator action:
   `awaiting_answer`, `stalled`, `failed`, `completed`. Not actionable:
   `pending`, `running` (nothing to do), `cancelled` (orchestrator caused it).
