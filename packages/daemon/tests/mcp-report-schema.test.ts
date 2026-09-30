@@ -42,8 +42,8 @@ beforeEach(() => {
   engines = [];
 });
 
-afterEach(() => {
-  for (const engine of engines) engine.killChildren();
+afterEach(async () => {
+  for (const engine of engines) await engine.killChildren();
   try {
     db.close();
   } catch {

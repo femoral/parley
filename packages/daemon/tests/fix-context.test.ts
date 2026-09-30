@@ -38,8 +38,8 @@ beforeEach(() => {
   eng.setHubPort(9);
 });
 
-afterEach(() => {
-  eng.killChildren();
+afterEach(async () => {
+  await eng.killChildren();
   db.close();
   fs.rmSync(home, { recursive: true, force: true });
   for (const repo of repos.splice(0)) fs.rmSync(repo, { recursive: true, force: true });
@@ -71,12 +71,12 @@ describe("fix context snapshots (#409)", () => {
     });
     repos.push(repo);
     const parent = eng.delegate(request({ cwd: repo, useWorktree: true }));
-    eng.cancel(parent.id);
+    await eng.cancel(parent.id);
     updateTask(db, parent.id, { session_id: "legacy-session" });
     fs.rmSync(path.join(home, "tasks", parent.id, "runner-meta.json"));
     cwd = parent.worktree!;
     fs.writeFileSync(path.join(cwd, "keep.txt"), "retained checkout");
-    const fixed = eng.fix({ parentRef: parent.id, prompt: "fix legacy task", fresh });
+    const fixed = await eng.fix({ parentRef: parent.id, prompt: "fix legacy task", fresh });
     expect(fixed.worktree).toBe(parent.worktree);
     expectContext();
     const snapshot = JSON.parse(fs.readFileSync(path.join(home, "tasks", fixed.id, "runner-meta.json"), "utf8"));
@@ -95,7 +95,7 @@ describe("fix context snapshots (#409)", () => {
     });
     repos.push(repo);
     const parent = eng.delegate(request({ cwd: repo, useWorktree: true, contexts: [] }));
-    eng.cancel(parent.id);
+    await eng.cancel(parent.id);
     updateTask(db, parent.id, { session_id: "fixture-session" });
     // An empty snapshot marks the task as post-snapshot, not legacy.
     expect(JSON.parse(fs.readFileSync(path.join(home, "tasks", parent.id, "runner-meta.json"), "utf8")).contexts)
@@ -103,7 +103,7 @@ describe("fix context snapshots (#409)", () => {
     cwd = parent.worktree!;
     fs.mkdirSync(path.join(cwd, ".parley/context"), { recursive: true });
     fs.writeFileSync(path.join(cwd, ".parley/context/generated.md"), "written by the child");
-    const fixed = eng.fix({ parentRef: parent.id, prompt: "fix without context", fresh });
+    const fixed = await eng.fix({ parentRef: parent.id, prompt: "fix without context", fresh });
     expect(fixed.worktree).toBe(parent.worktree);
     expect(JSON.parse(fs.readFileSync(path.join(home, "tasks", fixed.id, "runner-meta.json"), "utf8")).contexts)
       .toEqual([]);
@@ -112,18 +112,18 @@ describe("fix context snapshots (#409)", () => {
     expect(fs.existsSync(path.join(cwd, ".parley/context/generated.md"))).toBe(false);
   });
 
-  it("a missing --cwd snapshot never adopts an unrelated task's context", () => {
+  it("a missing --cwd snapshot never adopts an unrelated task's context", async () => {
     const parent = eng.delegate(request({ contexts: [] }));
-    eng.cancel(parent.id);
+    await eng.cancel(parent.id);
     const unrelated = eng.delegate(request());
-    eng.cancel(unrelated.id);
+    await eng.cancel(unrelated.id);
     expectContext();
-    const fixed = eng.fix({ parentRef: parent.id, prompt: "fix without context", fresh: true });
+    const fixed = await eng.fix({ parentRef: parent.id, prompt: "fix without context", fresh: true });
     expect(fs.existsSync(path.join(cwd, ".parley/context"))).toBe(false);
-    eng.cancel(fixed.id);
+    await eng.cancel(fixed.id);
   });
 
-  it("a snapshot persistence failure rolls back the delegated worktree", () => {
+  it("a snapshot persistence failure rolls back the delegated worktree", async () => {
     const repo = makeGitRepo({ ".fake-vendor.json": JSON.stringify([{ exit: 1 }]) });
     repos.push(repo);
     const write = fs.writeFileSync;
@@ -145,9 +145,9 @@ describe("fix context snapshots (#409)", () => {
     expect(fs.existsSync(path.join(homePaths(home).worktrees, path.basename(repo), "t1"))).toBe(false);
   });
 
-  it("an interrupted snapshot write never publishes partial context", () => {
+  it("an interrupted snapshot write never publishes partial context", async () => {
     const parent = eng.delegate(request());
-    eng.cancel(parent.id);
+    await eng.cancel(parent.id);
     const write = fs.writeFileSync;
     const interrupted = vi.spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
       if (typeof file === "string" && path.basename(file).startsWith("runner-meta.json")) {
@@ -157,8 +157,8 @@ describe("fix context snapshots (#409)", () => {
       write(file, data, options);
     });
     try {
-      expect(() => eng.fix({ parentRef: parent.id, prompt: "fix", fresh: true }))
-        .toThrow("interrupted snapshot write");
+      await expect(eng.fix({ parentRef: parent.id, prompt: "fix", fresh: true }))
+        .rejects.toThrow("interrupted snapshot write");
     } finally {
       interrupted.mockRestore();
     }
@@ -168,12 +168,12 @@ describe("fix context snapshots (#409)", () => {
       .toEqual(contexts);
   });
 
-  it("a corrupt parent snapshot is diagnosed in the fix task's log", () => {
+  it("a corrupt parent snapshot is diagnosed in the fix task's log", async () => {
     const parent = eng.delegate(request());
-    eng.cancel(parent.id);
+    await eng.cancel(parent.id);
     fs.writeFileSync(path.join(home, "tasks", parent.id, "runner-meta.json"), '{"contexts":');
-    const fixed = eng.fix({ parentRef: parent.id, prompt: "fix", fresh: true });
-    eng.cancel(fixed.id);
+    const fixed = await eng.fix({ parentRef: parent.id, prompt: "fix", fresh: true });
+    await eng.cancel(fixed.id);
     const diag = fs.readFileSync(path.join(home, "tasks", fixed.id, "diag.log"), "utf8");
     expect(diag).toContain(parent.id);
     expect(diag).toMatch(/context snapshot.*could not be read/i);
@@ -181,39 +181,39 @@ describe("fix context snapshots (#409)", () => {
 
   it("a corrupt queued fix snapshot is diagnosed at spawn", async () => {
     const parent = eng.delegate(request());
-    eng.cancel(parent.id);
+    await eng.cancel(parent.id);
     updateTask(db, parent.id, { session_id: "fixture-session" });
     const blocker = eng.delegate(request({ contexts: [] }));
-    const fixed = eng.fix({ parentRef: parent.id, prompt: "fix" });
+    const fixed = await eng.fix({ parentRef: parent.id, prompt: "fix" });
     expect(fixed.state).toBe("queued");
     fs.writeFileSync(path.join(home, "tasks", fixed.id, "runner-meta.json"), '{"contexts":');
-    eng.cancel(blocker.id);
+    await eng.cancel(blocker.id);
     await expect.poll(() => getTask(db, fixed.id)?.state).toBe("failed");
     const diag = fs.readFileSync(path.join(home, "tasks", fixed.id, "diag.log"), "utf8");
     expect(diag).toContain(fixed.id);
     expect(diag).toMatch(/context snapshot.*could not be read/i);
   });
 
-  it("a fix of a fix retains attempt 1's snapshot after earlier logs expire", () => {
+  it("a fix of a fix retains attempt 1's snapshot after earlier logs expire", async () => {
     const parent = eng.delegate(request());
-    eng.cancel(parent.id);
-    const second = eng.fix({ parentRef: parent.id, prompt: "fix once", fresh: true });
-    eng.cancel(second.id);
+    await eng.cancel(parent.id);
+    const second = await eng.fix({ parentRef: parent.id, prompt: "fix once", fresh: true });
+    await eng.cancel(second.id);
     updateTask(db, parent.id, { completed_at: "2000-01-01T00:00:00.000Z" });
     expect(eng.gc().tasks.map((task) => task.task_id)).toContain(parent.id);
     expect(fs.existsSync(path.join(home, "tasks", parent.id))).toBe(false);
     fs.writeFileSync(path.join(cwd, ".parley/context/spec.md"), "child edits");
     fs.writeFileSync(path.join(cwd, ".parley/context/unrelated.md"), "stale");
 
-    const third = eng.fix({ parentRef: second.id, prompt: "fix twice", fresh: true });
+    const third = await eng.fix({ parentRef: second.id, prompt: "fix twice", fresh: true });
     expect(third.attempt).toBe(3);
     expectContext();
-    eng.cancel(third.id);
+    await eng.cancel(third.id);
   });
 
-  it("gc removes the durable context snapshot with expired task logs", () => {
+  it("gc removes the durable context snapshot with expired task logs", async () => {
     const parent = eng.delegate(request());
-    eng.cancel(parent.id);
+    await eng.cancel(parent.id);
     const logDir = path.join(home, "tasks", parent.id);
     const meta = JSON.parse(fs.readFileSync(path.join(logDir, "runner-meta.json"), "utf8"));
     expect(meta.contexts).toEqual(contexts);
@@ -226,12 +226,12 @@ describe("fix context snapshots (#409)", () => {
 
   it.each([true, false])("an unrelated --cwd task clears stale context and its fix inherits no files (fresh=%s)", async (fresh) => {
     const parent = eng.delegate(request());
-    eng.cancel(parent.id);
+    await eng.cancel(parent.id);
     const unrelated = eng.delegate(request({ contexts: [] }));
     expect(fs.existsSync(path.join(cwd, ".parley/context"))).toBe(false);
-    eng.cancel(unrelated.id);
+    await eng.cancel(unrelated.id);
     updateTask(db, unrelated.id, { session_id: "fixture-session" });
-    const fixed = eng.fix({ parentRef: unrelated.id, prompt: "fix without context", fresh });
+    const fixed = await eng.fix({ parentRef: unrelated.id, prompt: "fix without context", fresh });
     expect(fixed.resumed).toBe(fresh ? 0 : 1);
     expect(fs.existsSync(path.join(home, "tasks", fixed.id, "runner-meta.json"))).toBe(false);
     expect(fs.existsSync(path.join(cwd, ".parley/context"))).toBe(false);
@@ -241,12 +241,12 @@ describe("fix context snapshots (#409)", () => {
 
   it.each(["small", "large"])("restores contexts at enqueue and spawn for a %s resumed fix", async (size) => {
     const parent = eng.delegate(request());
-    eng.cancel(parent.id);
+    await eng.cancel(parent.id);
     updateTask(db, parent.id, { session_id: "fixture-session" });
     // Occupy the only slot so enqueue and spawn can be observed separately.
     const blocker = eng.delegate(request({ contexts: [] }));
     const prompt = size === "large" ? "fix " + "x".repeat(40_000) : "fix the failure";
-    const fixed = eng.fix({ parentRef: parent.id, prompt, orchestratorSessionId: "orch" });
+    const fixed = await eng.fix({ parentRef: parent.id, prompt, orchestratorSessionId: "orch" });
     expect(fixed.resumed).toBe(1);
     expect(fixed.state).toBe("queued");
     expectContext();
@@ -256,7 +256,7 @@ describe("fix context snapshots (#409)", () => {
     fs.rmSync(path.join(cwd, ".parley/context"), { recursive: true });
     fs.mkdirSync(path.join(cwd, ".parley/context"));
     fs.writeFileSync(path.join(cwd, ".parley/context/unrelated.md"), "stale");
-    eng.cancel(blocker.id);
+    await eng.cancel(blocker.id);
     await expect.poll(() => getTask(db, fixed.id)?.state).toBe("failed");
     expectContext();
     const log = fs.readFileSync(path.join(home, "tasks", fixed.id, "vendor.jsonl"), "utf8");

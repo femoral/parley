@@ -159,7 +159,7 @@ describe("hub port before restart recovery (#333)", () => {
       expect(row.state).not.toBe("queued");
     }
 
-    eng.killChildren();
+    await eng.killChildren();
   });
 
   /**
@@ -225,7 +225,7 @@ describe("hub port before restart recovery (#333)", () => {
     expect(launched.error ?? "").not.toMatch(HUB_PORT_ERROR);
     expect(launched.state).not.toBe("queued");
 
-    eng.killChildren();
+    await eng.killChildren();
   });
 
   it("startServer with durable queued tasks launches every one (none hub-port-fail)", async () => {

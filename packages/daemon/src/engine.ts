@@ -1,7 +1,8 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import type { Readable } from "node:stream";
 import {
   DEFAULT_NETWORK,
   DEFAULT_RETENTION_DAYS,
@@ -116,6 +117,7 @@ import {
   listQueuedTasks,
   listTasks,
   listTasksForSession,
+  listTasksForRun,
   markRunnerCompleted,
   markRunnerUnreachable,
   nextDeliverableId,
@@ -224,13 +226,14 @@ import {
   type PidStartTimeFn,
   type ProvenanceSnapshot,
 } from "./session-binding.js";
+import { liveGroupPids, stopProcessGroup } from "./process-group.js";
 import { taskLogDir } from "./discovery.js";
 import {
   actionRunVerb,
   cancelRunRow,
+  listCancellableRunTasks,
   drainRuns,
   forkRun,
-  listCancellableRunTasks,
   type ForkApplyResult,
   type ForkRunRequest,
   type GateVerbRequest,
@@ -348,9 +351,6 @@ const RUNNER_PROGRESS_FILE = "runner-progress.json";
  */
 export const REPORT_ACCEPTED_FALLBACK_MS = 30_000;
 
-/** How long a stopped child gets to exit on SIGTERM before SIGKILL. */
-const CHILD_STOP_GRACE_MS = 2_000;
-
 /** Resolve the post-report fallback window (env override for fast tests). */
 function reportAcceptedFallbackMs(): number {
   const raw = process.env.PARLEY_REPORT_ACCEPTED_FALLBACK_MS;
@@ -388,6 +388,9 @@ export class DelegateError extends Error {
     super(message);
   }
 }
+
+/** Workspace contention has a caller-facing message even on the queued spawn path. */
+class WorkspaceReuseError extends DelegateError {}
 
 /**
  * Breaking rename message for retired vendor ids (#286). Returns null for
@@ -782,9 +785,9 @@ interface ResolvedDelegate {
  * adapters, captures raw vendor streams as per-task JSONL, applies lifecycle
  * transitions, and wakes long-poll waiters on terminal states.
  *
- * Crash story (spec §3): children spawn into the daemon's process group and
- * die with it; the startup sweep (`sweepInterruptedTasks`, run by the server
- * before the engine takes requests) marks tasks recorded live as `stalled`.
+ * Each vendor leads its own persisted POSIX process group (ADR-0036). Normal
+ * shutdown stops those groups; after an abrupt daemon death, startup marks
+ * interrupted tasks stalled and fix checks for surviving groups before reuse.
  */
 /** Why a `fix` that wanted to resume ran fresh instead (#407). */
 export type ResumeSkippedReason = "workspace_recreated";
@@ -837,6 +840,20 @@ export class TaskEngine {
    * terminate a running child; also stopped on stall and daemon exit.
    */
   private readonly children = new Map<string, ChildProcess>();
+  /** Only groups spawned by this instance may be signalled during shutdown. */
+  private readonly ownedGroups = new Map<number, string>();
+  /** Concurrent stop paths may overlap; close checks defer to all of them. */
+  private readonly stoppingGroups = new Map<number, number>();
+  /** Suppress spawn/exit lifecycle changes until cancellation has stopped the group. */
+  private readonly cancelling = new Set<string>();
+  private readonly inFlightCancels = new Map<string, Promise<TaskRow>>();
+  private readonly resuming = new Set<string>();
+  /** Per-workspace, per-attempt-chain reservations bridge checks through pgid persistence. */
+  private readonly workspaceReservations = new Map<string, { taskId: string }>();
+  /** Pending fix/answer preparations release their ownership on spawn, failure or cancel. */
+  private readonly spawnWorkspaceReservations = new Map<string, () => void>();
+  private readonly cancellingRuns = new Set<string>();
+  private shutdownStop: Promise<void> | undefined;
   /**
    * Fallback timers armed when a report is accepted while the vendor child is
    * still live (#72). Fire `completeAcceptedReport` if the stream never closes.
@@ -1942,7 +1959,7 @@ export class TaskEngine {
    * to `parent`, inherit classification/posture/workspace/profile/vendor fields,
    * and either resume the parent's vendor session (`resume.enabled`, default
    * on) or start a fresh session (still chain-linked). Returns the new row
-   * immediately (ADR-0008).
+   * after verifying workspace group liveness (ADR-0008).
    *
    * Resume path is gated by `retry.max` (project, default 1 — count of
    * `resumed=true` in the chain) and a reattempt window (`retry.window` default
@@ -1955,7 +1972,7 @@ export class TaskEngine {
    *
    * The work-domain `type` (#151) is inherited alongside size/difficulty.
    */
-  fix(request: FixRequest): TaskRow & { resume_skipped_reason?: ResumeSkippedReason } {
+  async fix(request: FixRequest): Promise<TaskRow & { resume_skipped_reason?: ResumeSkippedReason }> {
     const parent = resolveTask(this.db, request.parentRef);
     if (!parent) {
       throw new DelegateError(`no such task: ${request.parentRef}`);
@@ -2036,6 +2053,7 @@ export class TaskEngine {
     let branch: string | null = null;
     let baseSha: string | null = null;
     let recreatedWorktree = false;
+    let releaseWorkspace: (() => void) | undefined;
     try {
       const resolved = this.resolveFixWorkspace(parent, id);
       workingDir = resolved.workingDir;
@@ -2043,6 +2061,9 @@ export class TaskEngine {
       branch = resolved.branch;
       baseSha = resolved.baseSha;
       recreatedWorktree = resolved.recreated;
+      releaseWorkspace = this.reserveWorkspace(workingDir, id, parent.id);
+      await this.assertWorkspaceGroupsEmpty(workingDir, parent.id);
+      if (this.shuttingDown || !this.db.isOpen) throw new DelegateError("daemon is shutting down");
       // Vendor sessions may stay bound to their original directory (#407).
       // Recreated workspaces use the same blank-session path as --fresh.
       canResume = resumeWanted && parent.session_id !== null && !recreatedWorktree;
@@ -2103,6 +2124,7 @@ export class TaskEngine {
         this.writeRunnerMeta(id, fixMeta);
       }
     } catch (err) {
+      releaseWorkspace?.();
       if (recreatedWorktree && worktreePath !== null && parent.repo !== null) {
         try {
           removeWorktree(parentMeta.local_mirror?.repo_local ?? parent.repo, worktreePath);
@@ -2114,77 +2136,128 @@ export class TaskEngine {
       throw new DelegateError(`failed to materialize task context: ${errorMessage(err)}`);
     }
 
-    // Fix binds its orchestrator session at spawn (#162 / #372): explicit →
-    // ancestry → parent registered session → workspace fallback. Parent
-    // inheritance only when the parent's session is still registered.
-    const workspaceRoot =
-      request.workspaceRoot ?? parent.repo ?? path.resolve(workingDir);
-    const { snapshot, freeformId } = this.bindOrchestrator({
-      explicitSessionId: request.orchestratorSessionId ?? null,
-      ancestryChain: request.ancestryChain ?? [],
-      workspaceRoot,
-      evalProjectRoot: parent.repo ?? workingDir,
-      parentSessionId: parent.orchestrator_session_id,
-    });
-    const orchSessionId = snapshot?.session_id ?? freeformId;
+    const releaseSpawnWorkspace = this.trackSpawnWorkspace(id, releaseWorkspace!);
+    let handedOff = false;
+    try {
+      // Fix binds its orchestrator session at spawn (#162 / #372): explicit →
+      // ancestry → parent registered session → workspace fallback. Parent
+      // inheritance only when the parent's session is still registered.
+      const workspaceRoot =
+        request.workspaceRoot ?? parent.repo ?? path.resolve(workingDir);
+      const { snapshot, freeformId } = this.bindOrchestrator({
+        explicitSessionId: request.orchestratorSessionId ?? null,
+        ancestryChain: request.ancestryChain ?? [],
+        workspaceRoot,
+        evalProjectRoot: parent.repo ?? workingDir,
+        parentSessionId: parent.orchestrator_session_id,
+      });
+      const orchSessionId = snapshot?.session_id ?? freeformId;
 
-    const row = insertTask(this.db, {
-      id,
-      name: parent.name,
-      vendor,
-      model: allowedModel,
-      effort: allowedEffort,
-      model_source: modelSource,
-      effort_source: effortSource,
-      profile: parent.profile,
-      runner: parent.runner,
-      repo: parent.repo,
-      // Inherit identity from the parent attempt (#313).
-      repo_key: parent.repo_key,
-      repo_fetch_url: parent.repo_fetch_url,
-      cwd: workingDir,
-      prompt: request.prompt,
-      orchestrator_session_id: orchSessionId,
-      orch_harness: snapshot?.harness ?? null,
-      orch_model: snapshot?.model ?? null,
-      orch_effort: snapshot?.effort ?? null,
-      worktree: worktreePath,
-      branch,
-      base_sha: baseSha,
-      sandbox: parent.sandbox,
-      network: parent.network === 1,
-      answer_timeout_ms: parent.answer_timeout_ms,
-      report_schema: parent.report_schema,
-      size: parent.size,
-      difficulty: parent.difficulty,
-      type: parent.type,
-      parent_task_id: parent.id,
-      attempt: parent.attempt + 1,
-      resumed: canResume,
-      // Seed so buildSpec/resume see the parent's vendor session immediately.
-      session_id: canResume ? parent.session_id : null,
-      // Fix inherits parent placement so reattempts never flip local↔remote (#315).
-      placement: this.inheritedPlacement(parent),
-    });
+      const row = insertTask(this.db, {
+        id,
+        name: parent.name,
+        vendor,
+        model: allowedModel,
+        effort: allowedEffort,
+        model_source: modelSource,
+        effort_source: effortSource,
+        profile: parent.profile,
+        runner: parent.runner,
+        repo: parent.repo,
+        // Inherit identity from the parent attempt (#313).
+        repo_key: parent.repo_key,
+        repo_fetch_url: parent.repo_fetch_url,
+        cwd: workingDir,
+        prompt: request.prompt,
+        orchestrator_session_id: orchSessionId,
+        orch_harness: snapshot?.harness ?? null,
+        orch_model: snapshot?.model ?? null,
+        orch_effort: snapshot?.effort ?? null,
+        worktree: worktreePath,
+        branch,
+        base_sha: baseSha,
+        sandbox: parent.sandbox,
+        network: parent.network === 1,
+        answer_timeout_ms: parent.answer_timeout_ms,
+        report_schema: parent.report_schema,
+        size: parent.size,
+        difficulty: parent.difficulty,
+        type: parent.type,
+        parent_task_id: parent.id,
+        attempt: parent.attempt + 1,
+        resumed: canResume,
+        // Seed so buildSpec/resume see the parent's vendor session immediately.
+        session_id: canResume ? parent.session_id : null,
+        // Fix inherits parent placement so reattempts never flip local↔remote (#315).
+        placement: this.inheritedPlacement(parent),
+      });
 
-    // Stable code on the wire (agents branch on it); prose goes to diag.log.
-    const resumeSkippedReason: ResumeSkippedReason | null =
-      resumeWanted && parent.session_id !== null && recreatedWorktree
-        ? "workspace_recreated"
-        : null;
-    if (resumeSkippedReason !== null) {
-      this.appendTaskDiag(
-        row.id,
-        `resume skipped (${resumeSkippedReason}): parent workspace was recreated at a new path; running fresh`,
-      );
+      // Stable code on the wire (agents branch on it); prose goes to diag.log.
+      const resumeSkippedReason: ResumeSkippedReason | null =
+        resumeWanted && parent.session_id !== null && recreatedWorktree
+          ? "workspace_recreated"
+          : null;
+      if (resumeSkippedReason !== null) {
+        this.appendTaskDiag(
+          row.id,
+          `resume skipped (${resumeSkippedReason}): parent workspace was recreated at a new path; running fresh`,
+        );
+      }
+
+      // #312: same claim handoff as delegate (remote parents stay remote).
+      this.dispatchClaim(row);
+      handedOff = this.admitted.has(id);
+      return {
+        ...(getTask(this.db, row.id) ?? row),
+        ...(resumeSkippedReason !== null ? { resume_skipped_reason: resumeSkippedReason } : {}),
+      };
+    } finally {
+      // Queued / remote fixes reserve again when admitted locally. Immediate
+      // admissions keep this reservation through prepare and pgid persistence.
+      if (!handedOff) releaseSpawnWorkspace();
     }
+  }
 
-    // #312: same claim handoff as delegate (remote parents stay remote).
-    this.dispatchClaim(row);
-    return {
-      ...(getTask(this.db, row.id) ?? row),
-      ...(resumeSkippedReason !== null ? { resume_skipped_reason: resumeSkippedReason } : {}),
+  /** Acquire before yielding; a contender cannot pass a check before pgid persistence. */
+  private reserveWorkspace(workingDir: string, taskId: string, chainMemberId = taskId): () => void {
+    const chain = collectAttemptChain(listTasks(this.db), chainMemberId);
+    const key = JSON.stringify([path.resolve(workingDir), chain[0]?.id ?? chainMemberId]);
+    const owner = this.workspaceReservations.get(key);
+    if (owner) {
+      throw new WorkspaceReuseError(`workspace reuse blocked by task ${owner.taskId}: vendor spawn is in progress`);
+    }
+    const reservation = { taskId };
+    this.workspaceReservations.set(key, reservation);
+    return () => {
+      if (this.workspaceReservations.get(key) === reservation) this.workspaceReservations.delete(key);
     };
+  }
+
+  private trackSpawnWorkspace(taskId: string, release: () => void): () => void {
+    const releaseTracked = () => {
+      release();
+      if (this.spawnWorkspaceReservations.get(taskId) === releaseTracked) {
+        this.spawnWorkspaceReservations.delete(taskId);
+      }
+    };
+    this.spawnWorkspaceReservations.set(taskId, releaseTracked);
+    return releaseTracked;
+  }
+
+  /** State is not evidence of exit: earlier attempts in this chain can still be live. */
+  private async assertWorkspaceGroupsEmpty(workingDir: string, chainMemberId: string, taskId?: string): Promise<void> {
+    const key = path.resolve(workingDir);
+    for (const earlier of collectAttemptChain(listTasks(this.db), chainMemberId)) {
+      if (earlier.id === taskId || earlier.process_group_id === null) continue;
+      if ((earlier.cwd === null || path.resolve(earlier.cwd) !== key) &&
+          (earlier.worktree === null || path.resolve(earlier.worktree) !== key)) continue;
+      if ((await liveGroupPids(earlier.process_group_id))?.length !== 0) {
+        throw new WorkspaceReuseError(
+          `workspace reuse blocked by task ${earlier.id}: process group ${earlier.process_group_id} still has live members`,
+        );
+      }
+      this.forgetGroup(earlier.id, earlier.process_group_id);
+    }
   }
 
   /**
@@ -2728,7 +2801,7 @@ export class TaskEngine {
     taskId: string,
     usage?: Record<string, number>,
   ): void {
-    if (this.shuttingDown) return;
+    if (this.shuttingDown || this.cancelling.has(taskId)) return;
     this.clearReportFallback(taskId);
     this.clearRunnerHeartbeat(taskId);
     this.admitted.delete(taskId);
@@ -2952,6 +3025,7 @@ export class TaskEngine {
   async askOrchestrator(taskId: string, question: string): Promise<AskOutcome> {
     const task = getTask(this.db, taskId);
     if (!task) return { error: `unknown task: ${taskId}` };
+    if (this.cancelling.has(taskId)) return { error: `task ${taskId} is being cancelled` };
     if (isSettledState(task.state)) {
       return { error: `task ${taskId} is already ${task.state}` };
     }
@@ -3012,28 +3086,66 @@ export class TaskEngine {
     pending.resolve({
       error: "answer timeout — the task is stalled; the orchestrator can resume it with `parley answer`",
     });
-    this.stopChild(taskId);
+    void this.stopChild(taskId).catch((err: unknown) => {
+      this.appendTaskDiag(taskId, `process group stop failed: ${errorMessage(err)}`);
+    });
   }
 
-  /** SIGTERM a task's child, escalating to SIGKILL after a short grace. */
-  private stopChild(taskId: string): void {
-    const child = this.children.get(taskId);
-    if (!child) return;
-    child.kill("SIGTERM");
-    const hardKill = setTimeout(() => {
-      child.kill("SIGKILL");
-    }, CHILD_STOP_GRACE_MS);
-    hardKill.unref();
-    child.once("close", () => clearTimeout(hardKill));
+  /** Forget an empty group without clearing a successor's replacement group. */
+  private forgetGroup(taskId: string, pgid: number): void {
+    this.ownedGroups.delete(pgid);
+    if (this.db.isOpen && getTask(this.db, taskId)?.process_group_id === pgid) {
+      updateTask(this.db, taskId, { process_group_id: null });
+    }
+  }
+
+  private async stopGroup(taskId: string, pgid: number, hard = false): Promise<void> {
+    this.stoppingGroups.set(pgid, (this.stoppingGroups.get(pgid) ?? 0) + 1);
+    try {
+      const survivors = await stopProcessGroup(pgid, hard);
+      if (survivors?.length === 0) {
+        this.forgetGroup(taskId, pgid);
+      } else {
+        this.appendTaskDiag(taskId,
+          `process group ${pgid} still has live members after stop deadline; surviving PIDs: ${survivors?.join(", ") ?? "unknown (enumeration unavailable)"}`);
+      }
+    } finally {
+      const remaining = this.stoppingGroups.get(pgid)! - 1;
+      if (remaining === 0) this.stoppingGroups.delete(pgid);
+      else this.stoppingGroups.set(pgid, remaining);
+    }
+  }
+
+  /** Give workers time to exit with their leader before recording survivors. */
+  private async observeClosedGroup(taskId: string, pgid: number): Promise<void> {
+    const stopping = () => this.stoppingGroups.has(pgid) || this.cancelling.has(taskId) || this.shuttingDown;
+    if (stopping()) return;
+    let pids = await liveGroupPids(pgid);
+    if (pids?.length !== 0) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      if (stopping()) return;
+      pids = await liveGroupPids(pgid);
+    }
+    if (stopping()) return;
+    if (pids?.length === 0) this.forgetGroup(taskId, pgid);
+    else this.appendTaskDiag(taskId,
+      `process group ${pgid} outlived vendor; surviving PIDs: ${pids?.join(", ") ?? "unknown (enumeration unavailable)"}`);
+  }
+
+  /** Stop the persisted group even if its direct child has already exited. */
+  private async stopChild(taskId: string, hard = false): Promise<void> {
+    const pgid = getTask(this.db, taskId)?.process_group_id;
+    if (pgid !== null && pgid !== undefined) await this.stopGroup(taskId, pgid, hard);
   }
 
   /**
-   * Hard-stop every live vendor child. Called on daemon shutdown — children
-   * must never outlive the daemon (spec §3: no orphans). Safe to call from a
-   * process `exit` handler (synchronous) and idempotent. Their tasks stay
+   * Hard-stop groups spawned by this instance, including surviving workers.
+   * Shared persisted rows may belong to a successor daemon. Safe to call from a
+   * process `exit` handler (signals are synchronous) and idempotent. Their tasks stay
    * recorded as they were; the next daemon's startup sweep stalls them.
    */
-  killChildren(): void {
+  killChildren(): Promise<void> {
+    if (this.shutdownStop) return this.shutdownStop;
     this.shuttingDown = true;
     // Disarm post-report fallbacks so they cannot flip rows while the DB is
     // closing; live tasks stay as-recorded for the next daemon's sweep.
@@ -3050,13 +3162,11 @@ export class TaskEngine {
     }
     // Unblock lease long-polls so shutdown is not held open.
     this.wakeRunnerLeaseWaiters();
-    for (const child of this.children.values()) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        /* already gone */
-      }
-    }
+    // Owned groups include those whose direct child left workers behind. All
+    // signals are sent before the first await, including in the exit hook.
+    this.shutdownStop = Promise.allSettled([...this.ownedGroups]
+      .map(([pgid, taskId]) => this.stopGroup(taskId, pgid, true))).then(() => {});
+    return this.shutdownStop;
   }
 
   /**
@@ -3073,7 +3183,7 @@ export class TaskEngine {
    * neither a pending question nor a stall to resume from. Answers correlate
    * to the single outstanding question by construction.
    */
-  answer(ref: string, text: string): TaskRow {
+  async answer(ref: string, text: string): Promise<TaskRow> {
     const task = resolveTask(this.db, ref);
     if (!task) throw new DelegateError(`no such task: ${ref}`);
 
@@ -3093,36 +3203,79 @@ export class TaskEngine {
     }
 
     if (task.state === "stalled") {
-      const adapter = this.adapterForTask(task);
-      if (!adapter) {
-        throw new DelegateError(`task ${task.id} has an unknown vendor: ${task.vendor ?? "?"}`);
+      if (this.resuming.has(task.id)) throw new DelegateError(`task ${task.id} is already resuming`);
+      this.resuming.add(task.id);
+      let releaseWorkspace: (() => void) | undefined;
+      let released = false;
+      let handedOff = false;
+      const releaseResume = () => {
+        if (released) return;
+        released = true;
+        releaseWorkspace?.();
+        this.resuming.delete(task.id);
+        if (this.spawnWorkspaceReservations.get(task.id) === releaseResume) {
+          this.spawnWorkspaceReservations.delete(task.id);
+        }
+      };
+      try {
+        const workingDir = task.worktree ?? task.cwd ?? process.cwd();
+        releaseWorkspace = this.reserveWorkspace(workingDir, task.id);
+        this.spawnWorkspaceReservations.set(task.id, releaseResume);
+        const adapter = this.adapterForTask(task);
+        if (!adapter) {
+          throw new DelegateError(`task ${task.id} has an unknown vendor: ${task.vendor ?? "?"}`);
+        }
+        // A crashed daemon or a timed-out stop may have left this task's group live.
+        // Stop it before changing the question or composing a replacement vendor.
+        if (task.process_group_id !== null) {
+          await this.stopGroup(task.id, task.process_group_id);
+          if ((await liveGroupPids(task.process_group_id))?.length !== 0) {
+            throw new DelegateError(
+              `task ${task.id}: process group ${task.process_group_id} still has live members; cannot resume`,
+            );
+          }
+        }
+        if (this.shuttingDown || !this.db.isOpen || this.cancelling.has(task.id)) {
+          throw new DelegateError(`task ${task.id} resume interrupted by cancellation or daemon shutdown`);
+        }
+        const current = getTask(this.db, task.id);
+        if (!current || current.state !== "stalled") {
+          throw new DelegateError(`task ${task.id} is ${current?.state ?? "gone"}; cannot resume`);
+        }
+        // Resume answers the recorded outstanding question when one is still on the row.
+        if (current.question_id !== null) {
+          answerQaTurn(this.db, task.id, current.question_id, text);
+        }
+        // Clear question/error while still `stalled` (#206 Recommendation A). The
+        // single published `→ running` edge comes from `runChild` when the child
+        // is actually live — no silent intermediate state write.
+        updateTask(this.db, task.id, {
+          question_id: null,
+          question: null,
+          error: null,
+        });
+        // Template profiles never compose resume (#195) — always fresh.
+        // Otherwise a vendor session can only be resumed if one was ever
+        // captured. A task swept stalled before its child spoke (e.g. daemon
+        // died right after delegate) has none — rerun it fresh with its
+        // original prompt instead.
+        const useTemplate = this.profileUsesLaunchTemplate(task.profile);
+        const revive =
+          !useTemplate && task.session_id !== null
+            ? this.resume(current, adapter, text, releaseResume)
+            : this.run(current, adapter, releaseResume);
+        void revive.catch((err: unknown) => {
+          releaseResume();
+          if (!this.shuttingDown && this.db.isOpen) {
+            this.fail(task.id, err instanceof WorkspaceReuseError
+              ? err.message : `task resume crashed: ${String(err)}`);
+          }
+        }).finally(releaseResume);
+        handedOff = true;
+        return getTask(this.db, task.id)!;
+      } finally {
+        if (!handedOff) releaseResume();
       }
-      // Resume answers the recorded outstanding question when one is still on the row.
-      if (task.question_id !== null) {
-        answerQaTurn(this.db, task.id, task.question_id, text);
-      }
-      // Clear question/error while still `stalled` (#206 Recommendation A). The
-      // single published `→ running` edge comes from `runChild` when the child
-      // is actually live — no silent intermediate state write.
-      updateTask(this.db, task.id, {
-        question_id: null,
-        question: null,
-        error: null,
-      });
-      // Template profiles never compose resume (#195) — always fresh.
-      // Otherwise a vendor session can only be resumed if one was ever
-      // captured. A task swept stalled before its child spoke (e.g. daemon
-      // died right after delegate) has none — rerun it fresh with its
-      // original prompt instead.
-      const useTemplate = this.profileUsesLaunchTemplate(task.profile);
-      const revive =
-        !useTemplate && task.session_id !== null
-          ? this.resume(task, adapter, text)
-          : this.run(task, adapter);
-      void revive.catch((err: unknown) => {
-        this.fail(task.id, `task resume crashed: ${String(err)}`);
-      });
-      return getTask(this.db, task.id)!;
     }
 
     throw new DelegateError(`task ${task.id} has no pending question to answer`);
@@ -3284,41 +3437,73 @@ export class TaskEngine {
   }
 
   /**
-   * Cancel a task: terminate its vendor child (if running) and move the task to
-   * `cancelled`, waking inbox/firehose long-poll waiters. Throws
+   * Cancel a task: stop its group, then publish `cancelled` once it is empty
+   * or survivors have been reported. Wakes inbox/firehose long-poll waiters. Throws
    * `DelegateError` (→ exit 2) for an unknown ref or an already-terminal task.
    * The worktree and captured logs are retained for inspection (never merged).
    */
-  cancel(ref: string): TaskRow {
+  async cancel(ref: string): Promise<TaskRow> {
     const task = resolveTask(this.db, ref);
     if (!task) throw new DelegateError(`no such task: ${ref}`);
+    const inFlight = this.inFlightCancels.get(task.id);
+    if (inFlight) {
+      const cancelled = await inFlight;
+      throw new DelegateError(`task ${task.id} is already ${cancelled.state}`);
+    }
     if (isTerminalState(task.state)) {
       throw new DelegateError(`task ${task.id} is already ${task.state}`);
     }
+    const stopping = this.cancelTask(task);
+    this.inFlightCancels.set(task.id, stopping);
+    try {
+      return await stopping;
+    } finally {
+      this.inFlightCancels.delete(task.id);
+    }
+  }
+
+  private async cancelTask(task: TaskRow): Promise<TaskRow> {
     // Free any parked `ask_orchestrator` promise; the child is about to die, so
     // nothing is left to receive its tool result.
-    this.pending.delete(task.id);
-    // Drop a post-report fallback so it cannot complete after we cancel (#72).
-    this.clearReportFallback(task.id);
-    this.clearRunnerHeartbeat(task.id);
-    this.admitted.delete(task.id);
-    // Terminate the child. Its own `close` handler fires afterwards, but the
-    // `cancelled` state is terminal so it will not be overwritten with `failed`.
-    const child = this.children.get(task.id);
-    if (child) child.kill("SIGTERM");
-    this.taskTransitions.apply(task.id, "cancelled", {
-      cause: "cancel",
-      fields: {
-        error: "cancelled by parley cancel",
-        completed_at: new Date().toISOString(),
-        // Clear any outstanding question so the terminal envelope honours the
-        // "question_id/question are null unless awaiting_answer" contract.
-        question_id: null,
-        question: null,
-        queued_at: null,
-      },
-    });
-    return getTask(this.db, task.id)!;
+    this.cancelling.add(task.id);
+    try {
+      this.settlePending(task.id, { error: "cancelled by parley cancel" });
+      // Drop a post-report fallback so it cannot complete after we cancel (#72).
+      this.clearReportFallback(task.id);
+      this.clearRunnerHeartbeat(task.id);
+      this.admitted.delete(task.id);
+      // Keep the slot/state until the process boundary is empty or reported.
+      try {
+        await this.stopChild(task.id);
+      } catch (err) {
+        this.appendTaskDiag(task.id, `process group stop could not be verified: ${errorMessage(err)}`);
+      }
+      if (this.shuttingDown || !this.db.isOpen) {
+        throw new DelegateError(`task ${task.id} cancellation interrupted by daemon shutdown`);
+      }
+      const current = getTask(this.db, task.id);
+      if (!current || isTerminalState(current.state)) {
+        throw new DelegateError(`task ${task.id} is already ${current?.state ?? "gone"}`);
+      }
+      // Preparation may never settle. Release now; stale completion keeps its
+      // own token and cannot clear a replacement's reservation or spawn.
+      this.spawnWorkspaceReservations.get(task.id)?.();
+      this.taskTransitions.apply(task.id, "cancelled", {
+        cause: "cancel",
+        fields: {
+          error: "cancelled by parley cancel",
+          completed_at: new Date().toISOString(),
+          // Clear any outstanding question so the terminal envelope honours the
+          // "question_id/question are null unless awaiting_answer" contract.
+          question_id: null,
+          question: null,
+          queued_at: null,
+        },
+      });
+      return getTask(this.db, task.id)!;
+    } finally {
+      this.cancelling.delete(task.id);
+    }
   }
 
   /**
@@ -5131,10 +5316,17 @@ export class TaskEngine {
     if (this.admitted.has(task.id)) return;
     if (isTerminalState(task.state)) return;
     this.admitted.add(task.id);
+    // The child may stall and acquire new answer-resume ownership before this
+    // admission settles. Cleanup must release only this admission's token.
+    const releaseWorkspace = this.spawnWorkspaceReservations.get(task.id);
     void this.startAdmittedTask(task).catch((err: unknown) => {
       this.admitted.delete(task.id);
-      this.fail(task.id, `task runner crashed: ${String(err)}`);
-    });
+      releaseWorkspace?.();
+      if (!this.shuttingDown && this.db.isOpen) {
+        this.fail(task.id, err instanceof WorkspaceReuseError
+          ? err.message : `task runner crashed: ${String(err)}`);
+      }
+    }).finally(() => releaseWorkspace?.());
   }
 
   /**
@@ -5370,30 +5562,39 @@ export class TaskEngine {
     // Template profiles never resume (#195) — treat any residual resumed=1 as fresh.
     const useTemplate = this.profileUsesLaunchTemplate(live.profile);
 
-    // Freshness at dequeue for resumed fix attempts (#171).
-    if (!useTemplate && live.parent_task_id !== null && live.resumed === 1) {
-      const parent = getTask(this.db, live.parent_task_id);
-      if (!parent) {
-        this.admitted.delete(live.id);
-        this.fail(live.id, `parent task ${live.parent_task_id} is gone; cannot resume`);
-        return;
-      }
-      try {
-        this.assertResumeWindow(parent, vendor);
-      } catch (err) {
-        this.admitted.delete(live.id);
-        const message = err instanceof Error ? err.message : String(err);
-        this.fail(live.id, message);
-        return;
-      }
-      const prompt = live.prompt ?? "";
-      await this.resumeFix(live, adapter, prompt);
-      return;
-    }
-
     if (live.parent_task_id !== null) {
-      const prompt = live.prompt ?? "";
-      await this.runFreshFix(live, adapter, prompt);
+      // Reserve before composing TASK.md or calling the adapter. A queued loser
+      // must not overwrite the winner's brief while the liveness check yields.
+      const workingDir = live.worktree ?? live.cwd ?? process.cwd();
+      const releaseWorkspace = this.spawnWorkspaceReservations.get(live.id)
+        ?? this.trackSpawnWorkspace(live.id, this.reserveWorkspace(workingDir, live.id));
+      try {
+        await this.assertWorkspaceGroupsEmpty(workingDir, live.id, live.id);
+        if (this.shuttingDown || !this.db.isOpen || this.cancelling.has(live.id) ||
+            isTerminalState(getTask(this.db, live.id)!.state)) return;
+
+        // Freshness at dequeue for resumed fix attempts (#171).
+        if (!useTemplate && live.resumed === 1) {
+          const parent = getTask(this.db, live.parent_task_id);
+          if (!parent) {
+            this.admitted.delete(live.id);
+            this.fail(live.id, `parent task ${live.parent_task_id} is gone; cannot resume`);
+            return;
+          }
+          try {
+            this.assertResumeWindow(parent, vendor);
+          } catch (err) {
+            this.admitted.delete(live.id);
+            this.fail(live.id, err instanceof Error ? err.message : String(err));
+            return;
+          }
+          await this.resumeFix(live, adapter, live.prompt ?? "");
+        } else {
+          await this.runFreshFix(live, adapter, live.prompt ?? "");
+        }
+      } finally {
+        releaseWorkspace();
+      }
       return;
     }
 
@@ -5453,7 +5654,7 @@ export class TaskEngine {
     // #333: onEnter/spawn from run advance also needs a bound hub; defer until
     // start() the same way concurrency drain does.
     if (this.hubPort === null) return;
-    if (this.drainingRuns || this.shuttingDown) return;
+    if (this.drainingRuns || this.shuttingDown || this.cancellingRuns.size > 0) return;
     this.drainingRuns = true;
     try {
       drainRuns(this.db, this.buildRunDrainHost());
@@ -5767,25 +5968,45 @@ export class TaskEngine {
    * forked. Cancels every non-terminal child task (kills vendor children),
    * then marks the run `cancelled`. Terminal runs are refused.
    */
-  cancelRun(runId: string): RunRow {
+  async cancelRun(runId: string): Promise<RunRow> {
     const existing = getRun(this.db, runId);
     if (existing === undefined) {
       throw new DelegateError(`no such run: ${runId}`);
     }
-    // Cancel tasks first so vendor children die before the run goes terminal.
-    for (const task of listCancellableRunTasks(this.db, runId)) {
-      try {
-        this.cancel(task.id);
-      } catch {
-        // Already terminal / race — keep cancelling siblings.
+    // Hold run advancement while sibling tasks settle; otherwise cancellation
+    // could enter the next step before every sibling's group has stopped.
+    this.cancellingRuns.add(runId);
+    try {
+      const cancellable = listCancellableRunTasks(this.db, runId);
+      const settledGroups = listTasksForRun(this.db, runId).filter((task) =>
+        isTerminalState(task.state) && task.process_group_id !== null);
+      const stops = await Promise.allSettled([...cancellable, ...settledGroups].map(async (task) => {
+        try {
+          if (isTerminalState(task.state)) await this.stopChild(task.id);
+          else await this.cancel(task.id);
+        } catch (err) {
+          if (err instanceof DelegateError && this.db.isOpen) {
+            const current = getTask(this.db, task.id);
+            if (current && isTerminalState(current.state)) return;
+          }
+          this.appendTaskDiag(task.id, `process group stop failed: ${errorMessage(err)}`);
+        }
+      }));
+      // All siblings have settled before the run hold can be released, even if
+      // an unexpected per-task failure escaped the best-effort diagnostic path.
+      const rejected = stops.find((result) => result.status === "rejected");
+      if (rejected?.status === "rejected") throw rejected.reason;
+      if (this.shuttingDown || !this.db.isOpen) {
+        throw new DelegateError(`run ${runId} cancellation interrupted by daemon shutdown`);
       }
+      const result = cancelRunRow(this.db, runId);
+      if (result.kind === "error") throw new DelegateError(result.message);
+      this.syncRunTransitions();
+      return result.run;
+    } finally {
+      this.cancellingRuns.delete(runId);
+      if (this.db.isOpen) this.drainRuns();
     }
-    const result = cancelRunRow(this.db, runId);
-    if (result.kind === "error") {
-      throw new DelegateError(result.message);
-    }
-    this.syncRunTransitions();
-    return result.run;
   }
 
   /**
@@ -6103,14 +6324,14 @@ export class TaskEngine {
   }
 
     /** Fresh run: spawn the vendor child via `prepare` (or template) and pump until exit. */
-  private async run(task: TaskRow, adapter: VendorAdapter): Promise<void> {
+  private async run(task: TaskRow, adapter: VendorAdapter, releaseWorkspace?: () => void): Promise<void> {
     const prompt = this.initialPrompt(task, adapter);
     const plan = this.profileUsesLaunchTemplate(task.profile)
       ? this.buildTemplatePlan(task, prompt)
       : this.applyVendorConfig(task, await adapter.prepare({ ...this.buildSpec(task), prompt }, this.hubFor(task.id)));
     await this.runChild(task, adapter, plan, prompt, {
       started_at: new Date().toISOString(),
-    });
+    }, releaseWorkspace);
   }
 
   /**
@@ -6119,14 +6340,14 @@ export class TaskEngine {
    * prompt, delivered to the child as the conversation's continuation.
    * `started_at` is kept from the original run.
    */
-  private async resume(task: TaskRow, adapter: VendorAdapter, answer: string): Promise<void> {
+  private async resume(task: TaskRow, adapter: VendorAdapter, answer: string, releaseWorkspace?: () => void): Promise<void> {
     const prompt = this.resumePrompt(task, adapter, answer);
     const spec: TaskSpec = { ...this.buildSpec(task), prompt };
     const plan = this.applyVendorConfig(task, await adapter.resume(spec, this.hubFor(task.id)));
     await this.runChild(task, adapter, plan, prompt, {
       // Kept from the original run; stamped here only if that never happened.
       ...(task.started_at === null ? { started_at: new Date().toISOString() } : {}),
-    });
+    }, releaseWorkspace);
   }
 
   /**
@@ -6273,100 +6494,137 @@ export class TaskEngine {
     /** Exact prompt string in argv — elided as `"<prompt>"` in launch_command. */
     prompt: string,
     onSpawn: TaskDataPatch,
+    reservedWorkspace?: () => void,
   ): Promise<void> {
     // `cancel` may have landed while the adapter was preparing; don't spawn a
     // child for an already-terminal task.
+    if (this.shuttingDown || !this.db.isOpen) {
+      this.admitted.delete(task.id);
+      return;
+    }
     const beforeSpawn = getTask(this.db, task.id);
-    if (!beforeSpawn || isTerminalState(beforeSpawn.state)) {
+    if (!beforeSpawn || isTerminalState(beforeSpawn.state) || this.shuttingDown || this.cancelling.has(task.id)) {
       this.admitted.delete(task.id);
       this.drainConcurrencyQueue();
       return;
     }
 
-    // Engine-side hub injection for every adapter (ADR-0011): children reach
-    // the REST/CLI fallback via these, independent of MCP config quality.
-    const hubUrl = this.hubBaseUrl();
-    const planEnv: Record<string, string> = {
-      ...plan.env,
-      PARLEY_HUB_URL: hubUrl,
-      PARLEY_TASK_ID: task.id,
-    };
-    // #154: record the final spawn argv (prompt elided) + cwd + env *names*
-    // only. Spawn-per-turn vendors append one entry per spawn.
-    const launchEntry = captureLaunchCommand(plan, prompt, planEnv);
-    const launch_command = appendLaunchCommand(beforeSpawn.launch_command, launchEntry);
-    // Materialize alongside other `.parley/` context so a subprocess that loses
-    // env can still find the hub. Worktrees already git-exclude `/.parley/`.
+    const releaseWorkspace = reservedWorkspace ?? this.spawnWorkspaceReservations.get(task.id);
+    let child: ChildProcessByStdio<null, Readable, Readable>;
+    let rawLog: fs.WriteStream;
+    let stderrLog: fs.WriteStream;
+    let diagLog: fs.WriteStream;
     try {
-      materializeChildHub(plan.cwd, hubUrl, task.id);
-    } catch (err) {
-      console.error(
-        `task ${task.id}: failed to materialize .parley/child.json: ${errorMessage(err)}`,
-      );
-    }
-
-    // Git-exclude vendor plumbing before writing it so the child can never
-    // stage secrets / MCP bridge scripts:
-    //  - parley worktree → worktree-private exclude (never touches source repo)
-    //  - --cwd inside a git repo → that repo's local .git/info/exclude (#286)
-    //  - --cwd outside git → skip silently
-    if (plan.files.length > 0) {
-      const relPaths = plan.files.map((file) => file.path);
-      try {
-        if (task.worktree !== null) {
-          excludeMaterializedFiles(task.worktree, relPaths);
-        } else {
-          excludeMaterializedFilesInCwdRepo(plan.cwd, relPaths);
+      if (beforeSpawn.process_group_id !== null) {
+        const pgid = beforeSpawn.process_group_id;
+        if ((await liveGroupPids(pgid))?.length !== 0) {
+          throw new DelegateError(`task ${task.id}: process group ${pgid} still has live members; cannot respawn`);
         }
+        this.forgetGroup(task.id, pgid);
+      }
+      // Async group checks may overlap a cancellation or shutdown.
+      if (this.shuttingDown || !this.db.isOpen || this.cancelling.has(task.id) ||
+          isTerminalState(getTask(this.db, task.id)!.state)) {
+        this.admitted.delete(task.id);
+        return;
+      }
+
+      const currentGroup = getTask(this.db, task.id)!.process_group_id;
+      if (currentGroup !== null) {
+        // Another resume may have spawned during an asynchronous group check.
+        // Never replace a persisted group that has not been observed empty.
+        throw new DelegateError(`task ${task.id}: process group ${currentGroup} has not been observed empty; cannot respawn`);
+      }
+
+      // Engine-side hub injection for every adapter (ADR-0011): children reach
+      // the REST/CLI fallback via these, independent of MCP config quality.
+      const hubUrl = this.hubBaseUrl();
+      const planEnv: Record<string, string> = {
+        ...plan.env,
+        PARLEY_HUB_URL: hubUrl,
+        PARLEY_TASK_ID: task.id,
+      };
+      // #154: record the final spawn argv (prompt elided) + cwd + env *names*
+      // only. Spawn-per-turn vendors append one entry per spawn.
+      const launchEntry = captureLaunchCommand(plan, prompt, planEnv);
+      const launch_command = appendLaunchCommand(beforeSpawn.launch_command, launchEntry);
+      // Materialize alongside other `.parley/` context so a subprocess that loses
+      // env can still find the hub. Worktrees already git-exclude `/.parley/`.
+      try {
+        materializeChildHub(plan.cwd, hubUrl, task.id);
       } catch (err) {
-        // Best-effort: a git failure here must not stop the task from running —
-        // but it leaves plumbing visible as untracked (blocking auto-remove of
-        // an untouched worktree), so record it in the daemon log, don't hide it.
         console.error(
-          `task ${task.id}: failed to git-exclude vendor files in ${
-            task.worktree ?? plan.cwd
-          }: ${errorMessage(err)}`,
+          `task ${task.id}: failed to materialize .parley/child.json: ${errorMessage(err)}`,
         );
       }
+
+      // Git-exclude vendor plumbing before writing it so the child can never
+      // stage secrets / MCP bridge scripts:
+      //  - parley worktree → worktree-private exclude (never touches source repo)
+      //  - --cwd inside a git repo → that repo's local .git/info/exclude (#286)
+      //  - --cwd outside git → skip silently
+      if (plan.files.length > 0) {
+        const relPaths = plan.files.map((file) => file.path);
+        try {
+          if (task.worktree !== null) {
+            excludeMaterializedFiles(task.worktree, relPaths);
+          } else {
+            excludeMaterializedFilesInCwdRepo(plan.cwd, relPaths);
+          }
+        } catch (err) {
+          // Best-effort: a git failure here must not stop the task from running —
+          // but it leaves plumbing visible as untracked (blocking auto-remove of
+          // an untouched worktree), so record it in the daemon log, don't hide it.
+          console.error(
+            `task ${task.id}: failed to git-exclude vendor files in ${
+              task.worktree ?? plan.cwd
+            }: ${errorMessage(err)}`,
+          );
+        }
+      }
+
+      writeMaterializedFiles(plan.cwd, plan.files);
+
+      const logDir = taskLogDir(this.paths, task.id);
+      fs.mkdirSync(logDir, { recursive: true });
+      rawLog = fs.createWriteStream(path.join(logDir, "vendor.jsonl"), { flags: "a" });
+      stderrLog = fs.createWriteStream(path.join(logDir, "stderr.log"), { flags: "a" });
+      // Distilled, greppable trail of adapter-tagged diagnostics (see
+      // VENDOR_DIAG_PREFIX) — separate from the untouched raw stream so a human
+      // or the orchestrator troubleshooting parley itself doesn't have to read
+      // the full vendor.jsonl to find e.g. a vendor approval gate silently
+      // cancelling submit_report/ask_orchestrator.
+      diagLog = fs.createWriteStream(path.join(logDir, "diag.log"), { flags: "a" });
+      // Spawn-time adapter diagnostics (#186) — preflight-probe findings and other
+      // prepare-phase anomalies that have no stream event to ride on.
+      for (const diag of plan.diagnostics ?? []) {
+        diagLog.write(`${new Date().toISOString()} ${diag}\n`);
+      }
+
+      const [command, ...args] = plan.argv;
+      if (!command) throw new Error(`adapter ${adapter.id} produced an empty argv`);
+      // POSIX detached spawn makes this vendor the leader of its own process
+      // group. Stop paths signal that group, containing ordinary descendants
+      // without signalling the daemon or another task's vendor.
+      child = spawn(command, args, {
+        cwd: plan.cwd,
+        env: { ...process.env, ...planEnv },
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
+      });
+      this.children.set(task.id, child);
+      if (child.pid !== undefined) this.ownedGroups.set(child.pid, task.id);
+
+      this.admitted.delete(task.id);
+      // The child is live: `pending|queued → running` (fresh run) or
+      // `stalled → running` (resume). Single published edge via transition module.
+      this.taskTransitions.apply(task.id, "running", {
+        cause: "spawn",
+        fields: { ...onSpawn, process_group_id: child.pid ?? null, launch_command, queued_at: null },
+      });
+    } finally {
+      releaseWorkspace?.();
     }
-
-    writeMaterializedFiles(plan.cwd, plan.files);
-
-    const logDir = taskLogDir(this.paths, task.id);
-    fs.mkdirSync(logDir, { recursive: true });
-    const rawLog = fs.createWriteStream(path.join(logDir, "vendor.jsonl"), { flags: "a" });
-    const stderrLog = fs.createWriteStream(path.join(logDir, "stderr.log"), { flags: "a" });
-    // Distilled, greppable trail of adapter-tagged diagnostics (see
-    // VENDOR_DIAG_PREFIX) — separate from the untouched raw stream so a human
-    // or the orchestrator troubleshooting parley itself doesn't have to read
-    // the full vendor.jsonl to find e.g. a vendor approval gate silently
-    // cancelling submit_report/ask_orchestrator.
-    const diagLog = fs.createWriteStream(path.join(logDir, "diag.log"), { flags: "a" });
-    // Spawn-time adapter diagnostics (#186) — preflight-probe findings and other
-    // prepare-phase anomalies that have no stream event to ride on.
-    for (const diag of plan.diagnostics ?? []) {
-      diagLog.write(`${new Date().toISOString()} ${diag}\n`);
-    }
-
-    const [command, ...args] = plan.argv;
-    if (!command) throw new Error(`adapter ${adapter.id} produced an empty argv`);
-    // Deliberately NOT detached: the child joins the daemon's process group
-    // (the daemon is a session leader) so a group kill takes children with it,
-    // and `killChildren` covers daemon shutdown — no orphans (spec §3).
-    const child = spawn(command, args, {
-      cwd: plan.cwd,
-      env: { ...process.env, ...planEnv },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    this.children.set(task.id, child);
-
-    this.admitted.delete(task.id);
-    // The child is live: `pending|queued → running` (fresh run) or
-    // `stalled → running` (resume). Single published edge via transition module.
-    this.taskTransitions.apply(task.id, "running", {
-      cause: "spawn",
-      fields: { ...onSpawn, launch_command, queued_at: null },
-    });
 
     const events: VendorEvent[] = [];
     let sessionId: string | undefined;
@@ -6392,6 +6650,7 @@ export class TaskEngine {
     const handleLine = (line: string, raw: fs.WriteStream): void => {
       // Raw stream is the durable record — stored untouched, unknown lines included.
       raw.write(`${line}\n`);
+      if (this.shuttingDown || !this.db.isOpen) return;
       const lineEvents = adapter.parseEvent(line);
       if (lineEvents.length === 0) return;
       events.push(...lineEvents);
@@ -6482,19 +6741,25 @@ export class TaskEngine {
         const current = isCurrentChild();
         if (current) this.children.delete(task.id);
         closeStreams();
-        if (!this.shuttingDown && current) {
+        if (!this.shuttingDown && current && !this.cancelling.has(task.id)) {
           // fail() promotes an already-accepted report to completed (#72).
           this.fail(task.id, `failed to spawn vendor child: ${errorMessage(err)}`);
         }
         resolve();
       });
       child.on("close", (code) => {
+        if (child.pid !== undefined) {
+          const pgid = child.pid;
+          void this.observeClosedGroup(task.id, pgid).catch((err: unknown) => {
+            this.appendTaskDiag(task.id, `process group exit check failed: ${errorMessage(err)}`);
+          });
+        }
         if (settled) return;
         settled = true;
         const current = isCurrentChild();
         if (current) this.children.delete(task.id);
         closeStreams();
-        if (this.shuttingDown || !current) {
+        if (this.shuttingDown || !current || this.cancelling.has(task.id)) {
           // Daemon-initiated kill (db is closing) or a superseded child:
           // either way, not a task outcome.
           resolve();

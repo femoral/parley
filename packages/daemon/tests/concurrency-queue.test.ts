@@ -57,10 +57,10 @@ beforeEach(() => {
   liveEngines.length = 0;
 });
 
-afterEach(() => {
+afterEach(async () => {
   for (const eng of liveEngines) {
     try {
-      eng.killChildren();
+      await eng.killChildren();
     } catch {
       /* ignore */
     }
@@ -183,7 +183,7 @@ describe("concurrency queue (#171)", () => {
     // dispatchClaim / InProcessExecutor.offer only on new work. Drain runs on
     // transitioned(terminal). cancel requires non-terminal; use a tiny helper
     // path: cancel is fine on holders (no child) and frees the slot.
-    eng.cancel(h1);
+    await eng.cancel(h1);
     // Waiter may go pending→running→failed quickly without a hub; the important
     // acceptance is that it *left* queued once a slot freed.
     await waitFor(() => getTask(db, third.id)?.state !== "queued");
@@ -191,18 +191,18 @@ describe("concurrency queue (#171)", () => {
 
     // Cleanup remaining
     try {
-      eng.cancel(h2);
+      await eng.cancel(h2);
     } catch {
       /* ok */
     }
     try {
-      eng.cancel(third.id);
+      await eng.cancel(third.id);
     } catch {
       /* may already be terminal from spawn failure without hub */
     }
   });
 
-  it("no cap configured behaves like today (starts immediately, never queued)", () => {
+  it("no cap configured behaves like today (starts immediately, never queued)", async () => {
     writeParleyConfig({});
     insertRunningSlot();
     insertRunningSlot();
@@ -211,7 +211,7 @@ describe("concurrency queue (#171)", () => {
     // Admitted immediately — not parked in queued.
     expect(getTask(db, row.id)!.state).not.toBe("queued");
     try {
-      eng.cancel(row.id);
+      await eng.cancel(row.id);
     } catch {
       /* terminal ok */
     }
@@ -279,7 +279,7 @@ describe("concurrency queue (#171)", () => {
     expect(eng.queuePositionFor(getTask(db, t3)!)).toBe(3);
     // Head-of-line admission identity is pinned by the #326 drain tests below;
     // here we only pin restart durability + observable FIFO positions.
-    eng.killChildren();
+    await eng.killChildren();
   });
 
   it("profile + vendor caps both must have free slots", async () => {
@@ -295,7 +295,7 @@ describe("concurrency queue (#171)", () => {
     const info = eng.withQueueInfo(getTask(db, row.id)!);
     expect(info.blocking_cap).toBe("profile:slow");
     try {
-      eng.cancel(row.id);
+      await eng.cancel(row.id);
     } catch {
       /* ok */
     }
@@ -307,7 +307,7 @@ describe("concurrency queue (#171)", () => {
     const eng = engine();
     const row = eng.delegate(baseRequest());
     await waitFor(() => getTask(db, row.id)?.state === "queued");
-    const cancelled = eng.cancel(row.id);
+    const cancelled = await eng.cancel(row.id);
     expect(cancelled.state).toBe("cancelled");
     expect(cancelled.queued_at).toBeNull();
   });
@@ -353,7 +353,7 @@ describe("concurrency queue (#171)", () => {
     const waiter = eng.delegate(baseRequest());
     await waitFor(() => getTask(db, waiter.id)?.state === "queued");
 
-    const fixed = eng.fix({
+    const fixed = await eng.fix({
       parentRef: parentId,
       prompt: "please fix",
       fresh: true,
@@ -367,8 +367,8 @@ describe("concurrency queue (#171)", () => {
       eng.queuePositionFor(getTask(db, waiter.id)!)! + 1,
     );
 
-    eng.cancel(waiter.id);
-    eng.cancel(fixed.id);
+    await eng.cancel(waiter.id);
+    await eng.cancel(fixed.id);
   });
 
   it("resume window is validated at dequeue, not enqueue", async () => {
@@ -416,7 +416,7 @@ describe("concurrency queue (#171)", () => {
     });
 
     // Fix should enqueue (budget ok); window is not checked at enqueue.
-    const fixed = eng.fix({
+    const fixed = await eng.fix({
       parentRef: parentId,
       prompt: "resume fix",
       fresh: false,
@@ -431,7 +431,7 @@ describe("concurrency queue (#171)", () => {
     });
 
     // Free the slot → dequeue re-validates and fails with window error.
-    eng.cancel(holder);
+    await eng.cancel(holder);
     await waitFor(() => getTask(db, fixed.id)!.state === "failed");
     const err = getTask(db, fixed.id)!.error ?? "";
     expect(err).toMatch(/reattempt window|expired|terminal for/i);
@@ -449,7 +449,7 @@ describe("concurrency queue (#171)", () => {
     // Vendor and profile both full → either or both named.
     const cap = eng.blockingCapFor(getTask(db, row.id)!);
     expect(cap).toMatch(/vendor:fake|profile:deep/);
-    eng.cancel(row.id);
+    await eng.cancel(row.id);
   });
 
   /**
@@ -459,13 +459,13 @@ describe("concurrency queue (#171)", () => {
    * `queued` (survives crash sweep) rather than stranded `pending` (swept to
    * stalled and never re-drained).
    */
-  it("mid-shutdown delegate at cap still parks as queued, not pending (#312)", () => {
+  it("mid-shutdown delegate at cap still parks as queued, not pending (#312)", async () => {
     writeParleyConfig({ vendors: { fake: { maxConcurrent: 1 } } });
     insertRunningSlot();
     const eng = engine();
     // Production SIGTERM sets this flag before server.close(); in-flight HTTP
     // may still complete and insert a row after the flag flips.
-    eng.killChildren();
+    await eng.killChildren();
 
     const row = eng.delegate(baseRequest());
     const after = getTask(db, row.id)!;

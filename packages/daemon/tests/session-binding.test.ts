@@ -552,8 +552,10 @@ describe("fix inherits parent orchestrator session (#372)", () => {
   let home: string;
   let cwd: string;
   let db: DatabaseHandle;
+  let taskEngine: TaskEngine | undefined;
 
   beforeEach(() => {
+    taskEngine = undefined;
     home = fs.mkdtempSync(path.join(os.tmpdir(), "parley-fix-orch-"));
     cwd = fs.mkdtempSync(path.join(os.tmpdir(), "parley-fix-orch-cwd-"));
     const paths = homePaths(home);
@@ -562,11 +564,13 @@ describe("fix inherits parent orchestrator session (#372)", () => {
       path.join(home, "parley.json"),
       JSON.stringify(withFakeAllowlist({})),
     );
+    fs.writeFileSync(path.join(cwd, ".fake-vendor.json"), JSON.stringify([{ sleep: 60_000 }]));
     process.env.PARLEY_HOME = home;
     process.env.PARLEY_FAKE_VENDOR_BIN = FAKE_VENDOR_BIN;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await taskEngine?.killChildren();
     try {
       db.close();
     } catch {
@@ -579,11 +583,14 @@ describe("fix inherits parent orchestrator session (#372)", () => {
   });
 
   function eng(): TaskEngine {
-    return new TaskEngine(
+    if (taskEngine) return taskEngine;
+    taskEngine = new TaskEngine(
       db,
       homePaths(home),
       createAdapterRegistrySync(process.env),
     );
+    taskEngine.setHubPort(9);
+    return taskEngine;
   }
 
   function seedRegisteredParent(opts: {
@@ -639,11 +646,11 @@ describe("fix inherits parent orchestrator session (#372)", () => {
     return id;
   }
 
-  it("inherits parent session when fix caller binding does not resolve (neuter: fails if parent branch deleted)", () => {
+  it("inherits parent session when fix caller binding does not resolve (neuter: fails if parent branch deleted)", async () => {
     const parentId = seedRegisteredParent({ sessionId: "orch-parent" });
     // Caller workspace differs from the registered session; no explicit id,
     // empty ancestry → only parent inheritance can bind.
-    const fixed = eng().fix({
+    const fixed = await eng().fix({
       parentRef: parentId,
       prompt: "please fix",
       fresh: true,
@@ -655,17 +662,17 @@ describe("fix inherits parent orchestrator session (#372)", () => {
     expect(fixed.orch_harness).toBe("claude");
     expect(fixed.orch_model).toBe("opus");
     expect(fixed.orch_effort).toBe("high");
-    eng().cancel(fixed.id);
+    await eng().cancel(fixed.id);
   });
 
-  it("fix --fresh inherits parent session identically", () => {
+  it("fix --fresh inherits parent session identically", async () => {
     const parentId = seedRegisteredParent({
       sessionId: "orch-fresh",
       harness: "codex",
       model: "gpt-5",
       effort: "medium",
     });
-    const fixed = eng().fix({
+    const fixed = await eng().fix({
       parentRef: parentId,
       prompt: "fresh fix",
       fresh: true,
@@ -677,10 +684,10 @@ describe("fix inherits parent orchestrator session (#372)", () => {
     expect(fixed.orch_harness).toBe("codex");
     expect(fixed.orch_model).toBe("gpt-5");
     expect(fixed.orch_effort).toBe("medium");
-    eng().cancel(fixed.id);
+    await eng().cancel(fixed.id);
   });
 
-  it("explicit session on fix call wins over parent", () => {
+  it("explicit session on fix call wins over parent", async () => {
     const parentId = seedRegisteredParent({ sessionId: "orch-parent" });
     insertSession(db, {
       id: "orch-explicit",
@@ -690,7 +697,7 @@ describe("fix inherits parent orchestrator session (#372)", () => {
       workspace_root: "/other",
       anchor: { machine_id: "m1", pid: 2002, start_time: "t-ex" },
     });
-    const fixed = eng().fix({
+    const fixed = await eng().fix({
       parentRef: parentId,
       prompt: "explicit wins",
       fresh: true,
@@ -701,10 +708,10 @@ describe("fix inherits parent orchestrator session (#372)", () => {
     expect(fixed.orchestrator_session_id).toBe("orch-explicit");
     expect(fixed.orch_harness).toBe("grok");
     expect(fixed.orch_model).toBe("grok-4");
-    eng().cancel(fixed.id);
+    await eng().cancel(fixed.id);
   });
 
-  it("ancestry-resolved session on fix call wins over parent", () => {
+  it("ancestry-resolved session on fix call wins over parent", async () => {
     const parentId = seedRegisteredParent({ sessionId: "orch-parent" });
     insertSession(db, {
       id: "orch-ancestry",
@@ -714,7 +721,7 @@ describe("fix inherits parent orchestrator session (#372)", () => {
       workspace_root: "/other",
       anchor: { machine_id: "m1", pid: 3003, start_time: "t-anc" },
     });
-    const fixed = eng().fix({
+    const fixed = await eng().fix({
       parentRef: parentId,
       prompt: "ancestry wins",
       fresh: true,
@@ -727,17 +734,17 @@ describe("fix inherits parent orchestrator session (#372)", () => {
     });
     expect(fixed.orchestrator_session_id).toBe("orch-ancestry");
     expect(fixed.orch_harness).toBe("pi");
-    eng().cancel(fixed.id);
+    await eng().cancel(fixed.id);
   });
 
-  it("deregistered parent session falls through without stamping dangling id", () => {
+  it("deregistered parent session falls through without stamping dangling id", async () => {
     const parentId = seedRegisteredParent({ sessionId: "orch-gone" });
     deleteSession(db, "orch-gone");
     expect(getSession(db, "orch-gone")).toBeUndefined();
     // Parent row still carries the stale id — fix must not re-stamp it.
     expect(getTask(db, parentId)!.orchestrator_session_id).toBe("orch-gone");
 
-    const fixed = eng().fix({
+    const fixed = await eng().fix({
       parentRef: parentId,
       prompt: "no dangling",
       fresh: true,
@@ -749,10 +756,10 @@ describe("fix inherits parent orchestrator session (#372)", () => {
     expect(fixed.orch_harness).toBeNull();
     expect(fixed.orch_model).toBeNull();
     expect(fixed.orch_effort).toBeNull();
-    eng().cancel(fixed.id);
+    await eng().cancel(fixed.id);
   });
 
-  it("provenance on inherited binding matches registered session snapshot", () => {
+  it("provenance on inherited binding matches registered session snapshot", async () => {
     const parentId = seedRegisteredParent({
       sessionId: "orch-prov",
       harness: "hermes",
@@ -765,7 +772,7 @@ describe("fix inherits parent orchestrator session (#372)", () => {
     expect(sess.model).toBe("h-model");
     expect(sess.effort).toBe("max");
 
-    const fixed = eng().fix({
+    const fixed = await eng().fix({
       parentRef: parentId,
       prompt: "prov",
       fresh: true,
@@ -777,6 +784,6 @@ describe("fix inherits parent orchestrator session (#372)", () => {
     expect(fixed.orch_harness).toBe(sess.harness);
     expect(fixed.orch_model).toBe(sess.model);
     expect(fixed.orch_effort).toBe(sess.effort);
-    eng().cancel(fixed.id);
+    await eng().cancel(fixed.id);
   });
 });

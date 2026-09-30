@@ -58,12 +58,12 @@ beforeEach(() => {
   engine = new TaskEngine(db, homePaths(home), createAdapterRegistrySync(process.env));
 });
 
-afterEach(() => {
+afterEach(async () => {
   try {
     // Cancel any live tasks so vendor children do not outlive the fixture.
     for (const t of listTasksForRun(db, getLatestRunId() ?? "")) {
       try {
-        engine.cancel(t.id);
+        await engine.cancel(t.id);
       } catch {
         /* already terminal / gone */
       }

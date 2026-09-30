@@ -44,6 +44,8 @@ export type DatabaseHandle = DatabaseSyncInstance;
 /** A task row as surfaced to the CLI plane (`status` / `list`). */
 export interface TaskRow {
   id: string;
+  /** Persisted POSIX vendor process group; null before local spawn. */
+  process_group_id: number | null;
   name: string | null;
   vendor: string | null;
   model: string | null;
@@ -933,6 +935,8 @@ const MIGRATIONS: string[] = [
    CREATE INDEX runs_session_state_created ON runs(orchestrator_session_id, state, created_at DESC, id DESC);
    CREATE INDEX tasks_attention ON tasks((CASE state WHEN 'awaiting_answer' THEN '0' WHEN 'stalled' THEN '1' ELSE '2' END || ':' || updated_at), id) WHERE state IN ('awaiting_answer','stalled','failed');
    CREATE INDEX tasks_session_attention ON tasks(orchestrator_session_id, (CASE state WHEN 'awaiting_answer' THEN '0' WHEN 'stalled' THEN '1' ELSE '2' END || ':' || updated_at), id) WHERE state IN ('awaiting_answer','stalled','failed');`,
+  // #405: retain the task process boundary across daemon restarts.
+  `ALTER TABLE tasks ADD COLUMN process_group_id INTEGER;`,
 ];
 
 /** How many schema migrations have been applied — equals `PRAGMA user_version` after open. */
@@ -1007,7 +1011,7 @@ export function openDatabaseUpTo(paths: HomePaths, upTo: number): DatabaseHandle
   return db;
 }
 
-const TASK_COLUMNS = `id, name, vendor, model, effort, profile, runner, repo, repo_key, repo_fetch_url,
+const TASK_COLUMNS = `id, process_group_id, name, vendor, model, effort, profile, runner, repo, repo_key, repo_fetch_url,
    state, created_at, updated_at,
    cwd, prompt, session_id, usage, report, error, error_category, started_at, completed_at,
    question_id, question, worktree, branch, base_sha, sandbox, network,
@@ -1741,7 +1745,7 @@ export function listRoutingWaitTasks(db: DatabaseHandle): TaskRow[] {
 /**
  * Startup crash sweep (spec §3): local tasks that held a live child
  * (`running` / `awaiting_answer`) when the previous daemon died are marked
- * `stalled` — their children ran in the daemon's process group and died with
+ * `stalled` — their connection to the daemon was interrupted along with
  * it. Terminal and already-stalled tasks are untouched. Questions stay
  * recorded; a stalled task resumes via `parley answer` like any other.
  * Returns the number swept.
@@ -1788,6 +1792,7 @@ export function sweepInterruptedTasks(db: DatabaseHandle): number {
 export type TaskDataPatch = Partial<
   Pick<
     TaskRow,
+    | "process_group_id"
     | "session_id"
     | "usage"
     | "report"
@@ -2600,7 +2605,7 @@ const RUN_QUERY_RUN_COLUMNS = `id, workflow, version, type, workspace, repo, sta
    eval_baseline, eval_session_id, eval_harness, eval_model, eval_effort,
    base_ref, base_commit`;
 
-const RUN_QUERY_TASK_COLUMNS = `id, name, vendor, model, effort, profile, runner, repo, repo_key, repo_fetch_url,
+const RUN_QUERY_TASK_COLUMNS = `id, process_group_id, name, vendor, model, effort, profile, runner, repo, repo_key, repo_fetch_url,
    state, created_at, updated_at,
    cwd, prompt, session_id, usage, report, error, error_category, started_at, completed_at,
    question_id, question, worktree, branch, base_sha, sandbox, network,

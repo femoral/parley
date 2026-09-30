@@ -61,7 +61,7 @@ afterEach(async () => {
   }
   for (const eng of liveEngines) {
     try {
-      eng.killChildren();
+      await eng.killChildren();
     } catch {
       /* ignore */
     }
@@ -186,7 +186,7 @@ describe("max_concurrent on the wire (#350)", () => {
     expect(env.max_concurrent).toBe(2);
 
     try {
-      eng.cancel(third.id);
+      await eng.cancel(third.id);
     } catch {
       /* ok */
     }
@@ -215,7 +215,7 @@ describe("max_concurrent on the wire (#350)", () => {
     expect(env.blocking_cap).toBe("profile:slow");
 
     try {
-      eng.cancel(row.id);
+      await eng.cancel(row.id);
     } catch {
       /* ok */
     }

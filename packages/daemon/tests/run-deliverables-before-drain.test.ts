@@ -91,9 +91,9 @@ beforeEach(() => {
   engine.start();
 });
 
-afterEach(() => {
+afterEach(async () => {
   // Stop vendor children before closing the DB so exit handlers do not race.
-  engine.killChildren();
+  await engine.killChildren();
   try {
     db.close();
   } catch {

@@ -17,6 +17,7 @@ import {
 
 function row(partial: Partial<TaskRow> & { id: string }): TaskRow {
   return {
+    process_group_id: null,
     name: null,
     vendor: "fake",
     model: null,

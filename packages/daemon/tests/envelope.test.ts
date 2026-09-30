@@ -8,6 +8,7 @@ import { buildEnvelope } from "../src/report.js";
 
 function storageRow(partial: Partial<TaskRow> & { id: string }): TaskRow {
   return {
+    process_group_id: null,
     name: "chart",
     vendor: "fake",
     model: "fake-model",

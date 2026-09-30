@@ -11,6 +11,8 @@
  * an array of actions:
  *   { "emit": {...} }                       print a JSONL event line
  *   { "emit_raw": "text" }                  print a raw (non-JSON) line
+ *   { "start_worker": true }                worker appends worker.log; records PIDs
+ *   { "ignore_sigterm": true }              direct child ignores SIGTERM
  *   { "sleep": 250 }                        wait ms
  *   { "write_file": { "path": "...", "contents": "..." } }  write a file in cwd
  *   { "git_commit": { "message": "..." } }  stage all + commit in cwd
@@ -30,7 +32,7 @@
  * The result of each tool call is echoed to stdout as a JSONL event
  * ({"type":"tool_result", ...}) so tests can observe validation bounces.
  */
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -225,6 +227,19 @@ async function main() {
   for (const action of actions) {
     if (action.emit !== undefined) emit(action.emit);
     else if (action.emit_raw !== undefined) process.stdout.write(`${action.emit_raw}\n`);
+    else if (action.ignore_sigterm === true) process.on("SIGTERM", () => {});
+    else if (action.start_worker === true) {
+      const worker = spawn(process.execPath, ["-e", `
+        const fs = require("node:fs");
+        process.on("SIGTERM", () => {});
+        fs.writeFileSync("worker.pid", String(process.pid));
+        setInterval(() => fs.appendFileSync("worker.log", "tick\\n"), 25);
+      `], { stdio: "ignore" });
+      fs.writeFileSync("vendor.pid", String(process.pid));
+      // Keep the fixture's worker in the vendor's group, including when the
+      // vendor exits before its worker. Tests clean up both PIDs on failure.
+      worker.unref();
+    }
     else if (action.sleep !== undefined) await sleep(action.sleep);
     else if (action.write_file !== undefined) {
       const target = path.join(process.cwd(), action.write_file.path);

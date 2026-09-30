@@ -246,10 +246,11 @@ describe("parley answer resumes a stalled task", () => {
 });
 
 describe("daemon crash recovery (spec §3)", () => {
-  it("kill + restart: live tasks stalled, completed untouched, children die with the group, resumable", async () => {
+  it("kill + restart: live tasks stalled, completed untouched, separate vendor groups survive, resumable", async () => {
     const cwdA = taskDir(
       [
         { emit: { type: "session", session_id: "sess-A" } },
+        { start_worker: true },
         { sleep: 60_000 },
         { submit_report: REPORT },
       ],
@@ -270,11 +271,11 @@ describe("daemon crash recovery (spec §3)", () => {
     expect(discovery).not.toBeNull();
     const childPid = await waitForChildPid(home, "t1");
 
-    // Hard-kill the daemon's process group — the crash story. Children run in
-    // the daemon's group, so they die with it: no orphans.
+    // An abrupt daemon death cannot run task-group shutdown. The vendor's
+    // separate group survives; startup reaping is deliberately deferred (#405).
     process.kill(-discovery!.pid, "SIGKILL");
     await waitUntilDead(discovery!.pid);
-    await waitUntilDead(childPid);
+    expect(() => process.kill(childPid, 0)).not.toThrow();
 
     // Next CLI call auto-spawns a fresh daemon whose startup sweep marks tasks
     // recorded running as stalled; completed tasks are untouched.
@@ -291,9 +292,16 @@ describe("daemon crash recovery (spec §3)", () => {
       files_changed: [],
     });
 
-    // The crash-stalled task resumes the same way: answer → resume() → done.
+    // The startup sweep changes task state without reaping its surviving group.
+    expect(() => process.kill(childPid, 0)).not.toThrow();
+    const workerPid = Number(fs.readFileSync(path.join(cwdA, "worker.pid"), "utf8"));
+    expect(() => process.kill(workerPid, 0)).not.toThrow();
+
+    // Answer stops the orphaned group before starting the resumed vendor.
     const answer = await runCli(["answer", "t1", "keep going"], home);
     expect(answer.code).toBe(0);
+    await waitUntilDead(childPid);
+    await waitUntilDead(workerPid);
     await waitForState(home, "t1", "completed");
     const resumed = vendorEvents(home, "t1").find((e) => e.type === "resumed");
     expect(resumed!.session_id).toBe("sess-A");

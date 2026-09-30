@@ -195,7 +195,7 @@ describe("delegate allowlist choke point (#185)", () => {
     expect(row.profile).toBe("good");
   });
 
-  it("fix reattempt on a now-disallowed combo fails with the same error shape", () => {
+  it("fix reattempt on a now-disallowed combo fails with the same error shape", async () => {
     writeConfig(
       withFakeAllowlist({
         vendors: {
@@ -232,22 +232,22 @@ describe("delegate allowlist choke point (#185)", () => {
       },
     });
 
-    expect(() =>
+    await expect(
       engine().fix({
         parentRef: parent.id,
         prompt: "try again",
         fresh: true,
         orchestratorSessionId: "orch",
       }),
-    ).toThrow(/high/);
-    expect(() =>
+    ).rejects.toThrow(/high/);
+    await expect(
       engine().fix({
         parentRef: parent.id,
         prompt: "try again",
         fresh: true,
         orchestratorSessionId: "orch",
       }),
-    ).toThrow(/Allowed combos:/);
+    ).rejects.toThrow(/Allowed combos:/);
     // No new row created.
     expect(getTask(db, "t2")).toBeUndefined();
   });

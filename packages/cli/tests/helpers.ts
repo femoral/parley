@@ -477,9 +477,8 @@ function killHomeDaemon(home: string): void {
   const discovery = readDiscovery(home);
   if (discovery && isAlive(discovery.pid)) {
     try {
-      // The daemon is a session/process-group leader (spawned detached) and its
-      // vendor children share the group — kill the whole group so no test child
-      // outlives its daemon. Fall back to the pid alone if the group is gone.
+      // Stop the daemon first to prevent new spawns during fixture cleanup.
+      // Vendors own separate groups; their persisted IDs are killed below.
       process.kill(-discovery.pid, "SIGKILL");
     } catch {
       try {
@@ -488,6 +487,19 @@ function killHomeDaemon(home: string): void {
         /* already gone */
       }
     }
+  }
+  const dbPath = path.join(home, "parley.db");
+  if (fs.existsSync(dbPath)) {
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const rows = db.prepare("SELECT process_group_id FROM tasks WHERE process_group_id IS NOT NULL").all();
+      for (const row of rows) {
+        const pgid = Number(row.process_group_id);
+        if (!Number.isSafeInteger(pgid) || pgid <= 1) continue;
+        try { process.kill(-pgid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    } finally { db.close(); }
   }
 }
 

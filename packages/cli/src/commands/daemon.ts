@@ -119,10 +119,10 @@ async function daemonStop(ctx: CliContext, json: boolean): Promise<number> {
   let exited = await waitForExit(running.pid, STOP_TIMEOUT_MS);
   if (!exited) {
     // Daemon ignored SIGTERM (hung / stuck closing sockets): escalate.
-    // SIGKILL is untrappable, so the daemon's own child cleanup won't run —
-    // kill its whole process group (it is a session leader; vendor children
-    // share the group) so no child is orphaned (spec §3). Fall back to the
-    // bare pid if the group is already gone.
+    // SIGKILL is untrappable, so the daemon's task-group cleanup cannot run.
+    // Kill its own group (the daemon is a session leader), falling back to
+    // its pid if gone. Separate vendor groups may survive; persisted group
+    // IDs let the replacement daemon refuse unsafe workspace reuse.
     try {
       process.kill(-running.pid, "SIGKILL");
     } catch {

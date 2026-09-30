@@ -2563,18 +2563,18 @@ async function handleEventStream(
 }
 
 /** `POST /tasks/:ref/answer` — deliver an answer to a task's pending question. */
-function handleAnswer(
+async function handleAnswer(
   engine: TaskEngine,
   res: http.ServerResponse,
   ref: string,
   body: unknown,
-): void {
+): Promise<void> {
   if (!isRecord(body) || typeof body.text !== "string") {
     sendJson(res, 400, { error: "answer text is required" });
     return;
   }
   try {
-    const row = engine.answer(ref, body.text);
+    const row = await engine.answer(ref, body.text);
     sendJson(res, 200, { task_id: row.id, name: row.name, state: row.state, seq: row.seq });
   } catch (err) {
     if (err instanceof DelegateError) {
@@ -2669,9 +2669,9 @@ function handleEval(
 }
 
 /** `POST /tasks/:ref/cancel` — terminate the child and end the task `cancelled`. */
-function handleCancel(engine: TaskEngine, res: http.ServerResponse, ref: string): void {
+async function handleCancel(engine: TaskEngine, res: http.ServerResponse, ref: string): Promise<void> {
   try {
-    const row = engine.cancel(ref);
+    const row = await engine.cancel(ref);
     sendJson(res, 200, { task_id: row.id, name: row.name, state: row.state, seq: row.seq });
   } catch (err) {
     if (err instanceof DelegateError) {
@@ -2691,15 +2691,15 @@ const RUN_REENTRY_VERBS = new Set(["fork", "cancel"]);
  * cancel a live one. Body: `{ to?: string, note?: string }` (`to` required
  * for redirect; optional for fork with definition `reentry` default).
  */
-function handleRunVerb(
+async function handleRunVerb(
   engine: TaskEngine,
   res: http.ServerResponse,
   runId: string,
   verb: string,
   body: unknown,
-): void {
+): Promise<void> {
   if (RUN_REENTRY_VERBS.has(verb)) {
-    handleRunReentryVerb(engine, res, runId, verb, body);
+    await handleRunReentryVerb(engine, res, runId, verb, body);
     return;
   }
   if (!RUN_GATE_VERBS.has(verb)) {
@@ -2849,16 +2849,16 @@ function handleRunStart(
  * `POST /runs/:id/fork` and `POST /runs/:id/cancel` (ADR-0017 / #242).
  * Fork never accepts input overrides — only `to` / `note`.
  */
-function handleRunReentryVerb(
+async function handleRunReentryVerb(
   engine: TaskEngine,
   res: http.ServerResponse,
   runId: string,
   verb: string,
   body: unknown,
-): void {
+): Promise<void> {
   try {
     if (verb === "cancel") {
-      const run = engine.cancelRun(runId);
+      const run = await engine.cancelRun(runId);
       sendJson(res, 200, {
         run_id: run.id,
         state: run.state,
@@ -2916,12 +2916,12 @@ function handleRunReentryVerb(
  * classification/workspace and optionally resumes its vendor session
  * (#152 / #158). Body: `{ prompt, fresh?: boolean }`.
  */
-function handleFix(
+async function handleFix(
   engine: TaskEngine,
   res: http.ServerResponse,
   ref: string,
   body: unknown,
-): void {
+): Promise<void> {
   if (!isRecord(body)) {
     sendJson(res, 400, { error: "request body must be a JSON object" });
     return;
@@ -2945,7 +2945,7 @@ function handleFix(
   const orchSession = optionalString(body.orchestrator_session_id);
   const workspaceRoot = optionalString(body.workspace_root);
   try {
-    const task = engine.fix({
+    const task = await engine.fix({
       parentRef: ref,
       prompt,
       fresh: body.fresh === true,
@@ -3683,7 +3683,7 @@ function createHandler(
           handleRunEval(engine, res, runId, body);
           return;
         }
-        handleRunVerb(engine, res, runId, verb, body);
+        await handleRunVerb(engine, res, runId, verb, body);
         return;
       }
 
@@ -3801,9 +3801,11 @@ function createHandler(
             // Detail-only Q&A history (#79) — list envelopes omit it deliberately.
             // #164: attempt lineage + session + eval detail for status / Cove.
             const all = engine.list();
+            // Process containment is daemon storage, not part of the wire row.
+            const { process_group_id: _pgid, ...wireRow } = task;
             sendJson(res, 200, {
               task: envelopeFor(engine, task),
-              row: task,
+              row: wireRow,
               qa: engine.listQa(task.id),
               attempts: buildAttemptChain(task, all),
               session: buildSessionProvenance(task),
@@ -3817,7 +3819,7 @@ function createHandler(
           return;
         }
         if (method === "POST" && segments.length === 3 && segments[2] === "answer") {
-          handleAnswer(engine, res, ref, await readBody(req));
+          await handleAnswer(engine, res, ref, await readBody(req));
           return;
         }
         if (method === "POST" && segments.length === 3 && segments[2] === "eval") {
@@ -3825,11 +3827,11 @@ function createHandler(
           return;
         }
         if (method === "POST" && segments.length === 3 && segments[2] === "cancel") {
-          handleCancel(engine, res, ref);
+          await handleCancel(engine, res, ref);
           return;
         }
         if (method === "POST" && segments.length === 3 && segments[2] === "fix") {
-          handleFix(engine, res, ref, await readBody(req));
+          await handleFix(engine, res, ref, await readBody(req));
           return;
         }
       }
@@ -4366,7 +4368,7 @@ export async function startServer(
 ): Promise<DaemonServer> {
   const db = openDatabase(paths);
   // Crash sweep (spec §3): tasks recorded live by a previous daemon lost their
-  // children with its process group — mark them stalled before taking requests.
+  // child connections; groups may survive — mark tasks stalled before requests.
   sweepInterruptedTasks(db);
   // Config for plugins only: a corrupt file must not brick the daemon at
   // startup (UI discovery already degrades). Plugin load failures are logged
@@ -4435,7 +4437,7 @@ export async function startServer(
   // process exits through — graceful close below, crash, signal handler —
   // hard-stop any still-running vendor children on the way out.
   process.on("exit", () => {
-    engine.killChildren();
+    void engine.killChildren();
   });
 
   // Idle auto-shutdown (#130). Open connections count as activity by
@@ -4491,14 +4493,13 @@ export async function startServer(
       // concurrency queue / runs — admitAndStart → hubFor() needs a bound port.
       engine.setHubPort(port);
       engine.start();
-      const close = () =>
-        new Promise<void>((resolveClose, rejectClose) => {
-          stopGc();
-          if (idleTimer !== undefined) clearInterval(idleTimer);
-          // Stop children first: a live child holds an open MCP connection
-          // (a blocked ask_orchestrator) that would keep the server from
-          // closing; killing it releases the socket.
-          engine.killChildren();
+      const close = async () => {
+        stopGc();
+        if (idleTimer !== undefined) clearInterval(idleTimer);
+        // Stop groups before closing: a vendor's blocked MCP request holds
+        // its socket open, and workers must stop before the DB closes.
+        await engine.killChildren();
+        return new Promise<void>((resolveClose, rejectClose) => {
           server.close((err) => {
             db.close();
             if (err) rejectClose(err);
@@ -4508,6 +4509,7 @@ export async function startServer(
           // a 25s poll window.
           server.closeAllConnections();
         });
+      };
       resolve({ port, bind, close });
     });
   });

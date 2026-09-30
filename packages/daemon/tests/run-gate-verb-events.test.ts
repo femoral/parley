@@ -157,9 +157,9 @@ beforeEach(() => {
   db = openDatabase(homePaths(home));
 });
 
-afterEach(() => {
+afterEach(async () => {
   try {
-    engine?.killChildren();
+    await engine?.killChildren();
   } catch {
     /* not started */
   }

@@ -36,8 +36,8 @@ beforeEach(() => {
   process.env.PARLEY_FAKE_VENDOR_BIN = FAKE_VENDOR_BIN;
 });
 
-afterEach(() => {
-  for (const eng of engines.splice(0)) eng.killChildren();
+afterEach(async () => {
+  for (const eng of engines.splice(0)) await eng.killChildren();
   try {
     db.close();
   } catch {
@@ -128,7 +128,7 @@ function delegateRetainedWorktree(eng: TaskEngine, repo: string, vendor = "fake"
 }
 
 describe("fix workspace validation (#180)", () => {
-  it("runs fresh with composed context when a session's parent worktree was cleaned (#407)", () => {
+  it("runs fresh with composed context when a session's parent worktree was cleaned (#407)", async () => {
     const repo = makeGitRepo({ "README.md": "hi\n" });
     scratch.push(repo);
     const eng = engine();
@@ -136,7 +136,7 @@ describe("fix workspace validation (#180)", () => {
     updateTask(db, parent.taskId, { session_id: "sess-parent" });
     eng.clean(parent.taskId);
 
-    const fixed = eng.fix({
+    const fixed = await eng.fix({
       parentRef: parent.taskId,
       prompt: "please fix the edge case",
       orchestratorSessionId: "orch",
@@ -154,11 +154,11 @@ describe("fix workspace validation (#180)", () => {
       expect(brief).toContain("Report: done (outcome: success)");
       expect(brief).toContain("## Fix request\n\nplease fix the edge case");
     } finally {
-      eng.cancel(fixed.id);
+      await eng.cancel(fixed.id);
     }
   });
 
-  it("recreates a git checkout after clean + fix --fresh", () => {
+  it("recreates a git checkout after clean + fix --fresh", async () => {
     const repo = makeGitRepo({ "README.md": "hi\n" });
     scratch.push(repo);
     const eng = engine();
@@ -175,7 +175,7 @@ describe("fix workspace validation (#180)", () => {
     expect(parentRow.branch).toBe(parent.branch);
     expect(parentRow.base_sha).toBeTruthy();
 
-    const fixed = eng.fix({
+    const fixed = await eng.fix({
       parentRef: parent.taskId,
       prompt: "please fix",
       fresh: true,
@@ -192,17 +192,17 @@ describe("fix workspace validation (#180)", () => {
     expect(fs.existsSync(path.join(fixed.cwd!, ".parley", "TASK.md"))).toBe(true);
     expect(fs.existsSync(path.join(fixed.cwd!, ".git"))).toBe(true);
 
-    eng.cancel(fixed.id);
+    await eng.cancel(fixed.id);
   });
 
-  it("reuses an existing worktree when it is still present", () => {
+  it("reuses an existing worktree when it is still present", async () => {
     const repo = makeGitRepo({ "README.md": "hi\n" });
     scratch.push(repo);
     const eng = engine();
     const parent = delegateRetainedWorktree(eng, repo);
     updateTask(db, parent.taskId, { session_id: "sess-parent" });
 
-    const fixed = eng.fix({
+    const fixed = await eng.fix({
       parentRef: parent.taskId,
       prompt: "please fix",
       orchestratorSessionId: "orch",
@@ -215,13 +215,13 @@ describe("fix workspace validation (#180)", () => {
     expect(fixed.cwd).toBe(parent.worktree);
     expect(isGitCheckout(fixed.cwd!)).toBe(true);
 
-    eng.cancel(fixed.id);
+    await eng.cancel(fixed.id);
   });
 
   it.each([
     { gate: "exhausted budget", retry: { max: 0 } },
     { gate: "stale window", retry: { window: "0ms" } },
-  ])("skips the $gate when recreating the parent worktree (#407)", ({ retry }) => {
+  ])("skips the $gate when recreating the parent worktree (#407)", async ({ retry }) => {
     const repo = makeGitRepo({ "README.md": "hi\n" });
     scratch.push(repo);
     fs.mkdirSync(path.join(repo, ".parley"), { recursive: true });
@@ -231,7 +231,7 @@ describe("fix workspace validation (#180)", () => {
     updateTask(db, parent.taskId, { session_id: "sess-parent", completed_at: "2000-01-01T00:00:00.000Z" });
     eng.clean(parent.taskId);
 
-    const fixed = eng.fix({
+    const fixed = await eng.fix({
       parentRef: parent.taskId,
       prompt: "please fix",
       orchestratorSessionId: "orch",
@@ -239,7 +239,7 @@ describe("fix workspace validation (#180)", () => {
     expect(fixed.resumed).toBe(0);
     expect(fixed.session_id).toBeNull();
     expect(isGitCheckout(fixed.cwd!)).toBe(true);
-    eng.cancel(fixed.id);
+    await eng.cancel(fixed.id);
   });
 
   it("launches a recreated Grok fix without -r <session> (golden argv, #407)", async () => {
@@ -260,7 +260,7 @@ if (process.argv[2] === "inspect") {
     updateTask(db, parent.taskId, { session_id: "sess-parent" });
     eng.clean(parent.taskId, { force: true });
 
-    const fixed = eng.fix({
+    const fixed = await eng.fix({
       parentRef: parent.taskId,
       prompt: "please fix",
       orchestratorSessionId: "orch",
@@ -278,7 +278,7 @@ if (process.argv[2] === "inspect") {
     expect(launches[0]!.argv).not.toContain("sess-parent");
   });
 
-  it("fails fast when a --cwd task's directory is gone", () => {
+  it("fails fast when a --cwd task's directory is gone", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "parley-cwd-gone-"));
     scratch.push(dir);
     fs.writeFileSync(
@@ -326,17 +326,17 @@ if (process.argv[2] === "inspect") {
 
     fs.rmSync(dir, { recursive: true, force: true });
 
-    expect(() =>
+    await expect(
       eng.fix({
         parentRef: row.id,
         prompt: "please fix",
         fresh: true,
         orchestratorSessionId: "orch",
       }),
-    ).toThrow(DelegateError);
+    ).rejects.toThrow(DelegateError);
 
     try {
-      eng.fix({
+      await eng.fix({
         parentRef: row.id,
         prompt: "please fix",
         fresh: true,
@@ -353,7 +353,7 @@ if (process.argv[2] === "inspect") {
     }
   });
 
-  it("does not treat a leftover empty dir as a valid worktree after clean", () => {
+  it("does not treat a leftover empty dir as a valid worktree after clean", async () => {
     const repo = makeGitRepo({ "README.md": "hi\n" });
     scratch.push(repo);
     const eng = engine();
@@ -369,7 +369,7 @@ if (process.argv[2] === "inspect") {
     // spawn there — recreate a real checkout instead.
     updateTask(db, parent.taskId, { cwd: parent.worktree });
 
-    const fixed = eng.fix({
+    const fixed = await eng.fix({
       parentRef: parent.taskId,
       prompt: "please fix",
       fresh: true,
@@ -380,6 +380,6 @@ if (process.argv[2] === "inspect") {
     expect(isGitCheckout(fixed.cwd!)).toBe(true);
     expect(git(fixed.cwd!, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe(parent.branch);
 
-    eng.cancel(fixed.id);
+    await eng.cancel(fixed.id);
   });
 });
