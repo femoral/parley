@@ -120,7 +120,10 @@ export async function runFix(ctx: CliContext, args: string[]): Promise<number> {
     ctx.stderr(`warning: ${ack.warning}\n`);
   }
   if (ack.resume_skipped_reason !== undefined) {
-    ctx.stderr(`note: running a fresh fix attempt; resume skipped because ${ack.resume_skipped_reason}.\n`);
+    const why = ack.resume_skipped_reason === "workspace_recreated"
+      ? "the parent workspace was recreated at a new path"
+      : ack.resume_skipped_reason;
+    ctx.stderr(`note: running a fresh fix attempt; resume skipped because ${why}.\n`);
   }
   const { warning: _warning, ...stdoutAck } = ack;
   printJson(ctx, stdoutAck);

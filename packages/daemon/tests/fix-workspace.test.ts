@@ -271,7 +271,7 @@ if (process.argv[2] === "inspect") {
     expect(launches).toHaveLength(1);
     expect(launches[0]!.argv).toEqual([
       bin, "-p", "<prompt>", "--output-format", "streaming-json",
-      "--no-auto-update", "--always-approve", "--cwd", fixed.cwd,
+      "--no-auto-update", "--always-approve", "--trust", "--cwd", fixed.cwd,
       "-m", "grok-test",
     ]);
     expect(launches[0]!.argv).not.toContain("-r");

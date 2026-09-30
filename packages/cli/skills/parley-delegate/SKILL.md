@@ -109,7 +109,7 @@ Rules that leave no room for interpretation:
 
    That creates a linked reattempt (inherits profile/workspace; may resume the parent vendor session — policy from `parley info`). Drive it with the same watch loop.
 
-   A local worktree resume requires the parent's worktree to still exist. If it was cleaned or removed, `fix` recreates a checkout on the parent's branch and runs fresh: a blank vendor session with the composed brief below, uncapped by resume budget or window. The ack says `resumed: false`; CLI stderr and the attempt's `diag.log` explain why resume was skipped.
+   A local worktree resume requires the parent's worktree to still exist. If it was cleaned or removed, `fix` recreates a checkout on the parent's branch and runs fresh: a blank vendor session with the composed brief below, uncapped by resume budget or window. The ack says `resumed: false` with `resume_skipped_reason: "workspace_recreated"`; CLI stderr and the attempt's `diag.log` explain why resume was skipped.
 
    If `parley fix` exits with `retry_limit_exceeded` (exit 7) or `reattempt_window_expired` (exit 8):
 

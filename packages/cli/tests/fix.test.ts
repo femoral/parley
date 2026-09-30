@@ -145,7 +145,7 @@ describe("parley fix — attempt chains (#152)", () => {
     expect(fix.code, fix.stderr).toBe(0);
     const ack = JSON.parse(fix.stdout) as { task_id: string; resumed: boolean; resume_skipped_reason: string };
     expect(ack.resumed).toBe(false);
-    expect(ack.resume_skipped_reason).toBe("parent workspace was recreated at a new path");
+    expect(ack.resume_skipped_reason).toBe("workspace_recreated");
     expect(fix.stderr).toContain("fresh");
     expect(fix.stderr).toContain("parent workspace was recreated at a new path");
     await waitForState(home, ack.task_id, "completed");
@@ -162,7 +162,7 @@ describe("parley fix — attempt chains (#152)", () => {
     const logs = path.join(home, "tasks", ack.task_id);
     expect(fs.readFileSync(path.join(logs, "vendor.jsonl"), "utf8")).not.toContain('"type":"resumed"');
     expect(fs.readFileSync(path.join(logs, "diag.log"), "utf8")).toContain(
-      "resume skipped: parent workspace was recreated at a new path; running fresh",
+      "resume skipped (workspace_recreated): parent workspace was recreated at a new path; running fresh",
     );
   });
 

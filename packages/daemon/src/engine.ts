@@ -785,6 +785,9 @@ interface ResolvedDelegate {
  * die with it; the startup sweep (`sweepInterruptedTasks`, run by the server
  * before the engine takes requests) marks tasks recorded live as `stalled`.
  */
+/** Why a `fix` that wanted to resume ran fresh instead (#407). */
+export type ResumeSkippedReason = "workspace_recreated";
+
 export class TaskEngine {
   /**
    * Append-only in-memory log of every task-state transition this daemon has
@@ -1949,7 +1952,7 @@ export class TaskEngine {
    *
    * The work-domain `type` (#151) is inherited alongside size/difficulty.
    */
-  fix(request: FixRequest): TaskRow & { resume_skipped_reason?: string } {
+  fix(request: FixRequest): TaskRow & { resume_skipped_reason?: ResumeSkippedReason } {
     const parent = resolveTask(this.db, request.parentRef);
     if (!parent) {
       throw new DelegateError(`no such task: ${request.parentRef}`);
@@ -2129,14 +2132,15 @@ export class TaskEngine {
       placement: this.inheritedPlacement(parent),
     });
 
-    const resumeSkippedReason =
+    // Stable code on the wire (agents branch on it); prose goes to diag.log.
+    const resumeSkippedReason: ResumeSkippedReason | null =
       resumeWanted && parent.session_id !== null && recreatedWorktree
-        ? "parent workspace was recreated at a new path"
+        ? "workspace_recreated"
         : null;
     if (resumeSkippedReason !== null) {
       this.appendTaskDiag(
         row.id,
-        `resume skipped: ${resumeSkippedReason}; running fresh`,
+        `resume skipped (${resumeSkippedReason}): parent workspace was recreated at a new path; running fresh`,
       );
     }
 
