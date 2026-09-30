@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { homePaths } from "@useparley/core";
 import { createAdapterRegistrySync } from "../src/adapters/index.js";
-import { getTask, insertRun, insertTask, listTasksForRun, openDatabase, openDatabaseUpTo, SCHEMA_VERSION, updateTask, writeTaskState, type DatabaseHandle } from "../src/db.js";
+import { getTask, insertRun, insertTask, listTasks, listTasksForRun, openDatabase, openDatabaseUpTo, SCHEMA_VERSION, updateTask, writeTaskState, type DatabaseHandle } from "../src/db.js";
 import { DelegateError, TaskEngine } from "../src/engine.js";
 import { withFakeAllowlist } from "./helpers.js";
 
@@ -34,6 +34,7 @@ afterEach(async () => {
   if (db.isOpen) db.close();
   fs.rmSync(home, { recursive: true, force: true });
   delete process.env.PARLEY_FAKE_VENDOR_BIN;
+  delete process.env.PARLEY_REPORT_ACCEPTED_FALLBACK_MS;
 });
 
 function engine(adapters = createAdapterRegistrySync(process.env)): TaskEngine {
@@ -100,6 +101,86 @@ it("cancel escalates when the vendor ignores SIGTERM", async () => {
   await eng.cancel(task.row.id);
   expect(live(task.vendor)).toBe(false);
   expect(live(task.worker)).toBe(false);
+});
+
+it("report fallback waits for workers before completing and permits a non-overlapping resumed fix (#410)", async () => {
+  process.env.PARLEY_REPORT_ACCEPTED_FALLBACK_MS = "50";
+  const eng = engine();
+  const task = await delegate(eng);
+  const report = { summary: "accepted result", outcome: "success", files_changed: [] };
+  expect(eng.submitReport(task.row.id, report)).toBeNull();
+  const accepted = getTask(db, task.row.id)!.report;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  // The leader exits on SIGTERM, but its worker keeps writing until SIGKILL.
+  expect(getTask(db, task.row.id)!.state).toBe("running");
+  expect(live(task.vendor)).toBe(false);
+  expect(live(task.worker)).toBe(true);
+  await waitFor(() => getTask(db, task.row.id)!.state === "completed");
+  expect(live(task.worker)).toBe(false);
+  expect(getTask(db, task.row.id)!.process_group_id).toBeNull();
+  expect(getTask(db, task.row.id)!.report).toBe(accepted);
+  expect(eng.hasLiveChild(task.row.id)).toBe(false);
+  fs.writeFileSync(path.join(task.cwd, ".fake-vendor.resume.json"), JSON.stringify([
+    { emit: { type: "message", text: "resumed after parent exit" } }, { sleep: 60_000 },
+  ]));
+  const fixed = await eng.fix({ parentRef: task.row.id, prompt: "continue" });
+  expect(fixed.resumed).toBe(1);
+  await waitFor(() => getTask(db, fixed.id)!.state === "running");
+  expect(live(task.vendor)).toBe(false);
+  expect(live(task.worker)).toBe(false);
+  await eng.cancel(fixed.id);
+});
+
+it("report fallback escalates a SIGTERM-resistant vendor and completes within the stop deadline (#410)", async () => {
+  process.env.PARLEY_REPORT_ACCEPTED_FALLBACK_MS = "50";
+  const eng = engine();
+  const task = await delegate(eng, true);
+  const start = Date.now();
+  const report = { summary: "accepted result", outcome: "success", files_changed: [] };
+  expect(eng.submitReport(task.row.id, report)).toBeNull();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(getTask(db, task.row.id)!.state).toBe("running");
+  expect(live(task.vendor)).toBe(true);
+  await waitFor(() => getTask(db, task.row.id)!.state === "completed");
+  expect(Date.now() - start).toBeLessThan(5_000);
+  expect(live(task.vendor)).toBe(false);
+  expect(live(task.worker)).toBe(false);
+  expect(JSON.parse(getTask(db, task.row.id)!.report!)).toEqual(report);
+});
+
+it.each([false, true])("report fallback records survivors and fix refuses without creating an attempt (fresh=%s, #410)", async (fresh) => {
+  process.env.PARLEY_REPORT_ACCEPTED_FALLBACK_MS = "50";
+  const eng = engine();
+  const task = await delegate(eng, true);
+  const kill = process.kill.bind(process);
+  // OS boundary: leave real fake-vendor processes alive past the kill deadline.
+  const signals = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+    if (pid === -task.vendor && signal !== 0) return true;
+    return kill(pid, signal);
+  });
+  try {
+    const start = Date.now();
+    const report = { summary: "accepted result", outcome: "success", files_changed: [] };
+    expect(eng.submitReport(task.row.id, report)).toBeNull();
+    await waitFor(() => getTask(db, task.row.id)!.state === "completed");
+    expect(Date.now() - start).toBeLessThan(5_000);
+    expect(live(task.vendor)).toBe(true);
+    expect(live(task.worker)).toBe(true);
+    expect(eng.hasLiveChild(task.row.id)).toBe(true);
+    expect(JSON.parse(getTask(db, task.row.id)!.report!)).toEqual(report);
+    const diag = fs.readFileSync(path.join(home, "tasks", task.row.id, "diag.log"), "utf8");
+    expect(diag).toContain("after stop deadline");
+    expect(diag).toContain(`process group ${task.vendor}`);
+    expect(diag).toContain(String(task.worker));
+    const before = listTasks(db);
+    await expect(eng.fix({ parentRef: task.row.id, prompt: "retry", fresh }))
+      .rejects.toThrow(DelegateError);
+    await expect(eng.fix({ parentRef: task.row.id, prompt: "retry", fresh }))
+      .rejects.toThrow(`workspace reuse blocked by task ${task.row.id}: process group ${task.vendor}`);
+    expect(listTasks(db)).toEqual(before);
+  } finally {
+    signals.mockRestore();
+  }
 });
 
 it("answer-timeout kills workers even after their vendor exits", async () => {
@@ -205,6 +286,67 @@ it("fix checks every earlier attempt in its chain, not just its parent", async (
   const fixed = await eng.fix({ parentRef: parent.row.id, prompt: "retry", fresh: true });
   await waitFor(() => getTask(db, fixed.id)?.state === "running");
   await eng.cancel(fixed.id);
+});
+
+it.each([false, true])("fix checks live attempts even in a different workspace without spending budget (fresh=%s, #410)", async (fresh) => {
+  const eng = engine();
+  const parent = await delegate(eng);
+  await eng.cancel(parent.row.id);
+  // A chain can retain groups in an older workspace after checkout recreation.
+  const earlierCwd = fs.mkdtempSync(path.join(os.tmpdir(), "parley-earlier-workspace-"));
+  dirs.push(earlierCwd);
+  fs.copyFileSync(path.join(parent.cwd, ".fake-vendor.json"), path.join(earlierCwd, ".fake-vendor.json"));
+  updateTask(db, parent.row.id, { cwd: earlierCwd });
+  const earlierRow = await eng.fix({ parentRef: parent.row.id, prompt: "earlier retry", fresh: true });
+  updateTask(db, parent.row.id, { cwd: parent.cwd });
+  await waitFor(() => fs.existsSync(path.join(earlierCwd, "worker.log")));
+  const earlier = { row: earlierRow, vendor: getTask(db, earlierRow.id)!.process_group_id! };
+  const before = listTasks(db);
+  await expect(eng.fix({ parentRef: parent.row.id, prompt: "retry", fresh }))
+    .rejects.toThrow(`workspace reuse blocked by task ${earlier.row.id}: process group ${earlier.vendor}`);
+  expect(listTasks(db)).toEqual(before);
+  await eng.cancel(earlier.row.id);
+  fs.writeFileSync(path.join(parent.cwd, ".fake-vendor.resume.json"), JSON.stringify([{ sleep: 60_000 }]));
+  const fixed = await eng.fix({ parentRef: parent.row.id, prompt: "retry", fresh });
+  expect(fixed.resumed).toBe(fresh ? 0 : 1);
+  await waitFor(() => getTask(db, fixed.id)!.state === "running");
+  await eng.cancel(fixed.id);
+});
+
+it.each([false, true])("fix reserves the whole chain while another workspace prepares a vendor (fresh=%s, #410)", async (fresh) => {
+  const adapters = createAdapterRegistrySync(process.env);
+  const fake = adapters.get("fake")!;
+  const eng = engine(adapters);
+  const parent = await delegate(eng);
+  await eng.cancel(parent.row.id);
+  const earlierCwd = fs.mkdtempSync(path.join(os.tmpdir(), "parley-preparing-workspace-"));
+  dirs.push(earlierCwd);
+  fs.copyFileSync(path.join(parent.cwd, ".fake-vendor.json"), path.join(earlierCwd, ".fake-vendor.json"));
+  updateTask(db, parent.row.id, { cwd: earlierCwd });
+  const earlier = await eng.fix({ parentRef: parent.row.id, prompt: "earlier retry", fresh: true });
+  updateTask(db, parent.row.id, { cwd: parent.cwd });
+  await waitFor(() => fs.existsSync(path.join(earlierCwd, "worker.log")));
+  await eng.cancel(earlier.id);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let preparing = false;
+  adapters.set("fake", { ...fake, prepare: async (...args) => {
+    preparing = true;
+    await held;
+    return fake.prepare(...args);
+  } });
+  const winner = await eng.fix({ parentRef: earlier.id, prompt: "held preparation", fresh: true });
+  try {
+    await waitFor(() => preparing);
+    const before = listTasks(db);
+    await expect(eng.fix({ parentRef: parent.row.id, prompt: "competing retry", fresh }))
+      .rejects.toThrow(`workspace reuse blocked by task ${winner.id}: vendor spawn is in progress`);
+    expect(listTasks(db)).toEqual(before);
+  } finally {
+    release();
+  }
+  await waitFor(() => getTask(db, winner.id)!.state === "running");
+  await eng.cancel(winner.id);
 });
 
 it("fix permits an unrelated live task sharing its directory", async () => {

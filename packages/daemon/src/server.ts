@@ -2097,8 +2097,8 @@ function handleGc(engine: TaskEngine, res: http.ServerResponse, body: unknown): 
  * terminal states (`completed`/`failed`/`cancelled`) *and* its child has
  * actually exited — `stalled` is deliberately excluded (a `parley answer`
  * resume can append more to the same file later), and a `completed` row with
- * a still-open child (the post-report fallback can complete before the child
- * exits, #72) must not report final either. While not there yet, `eof` is
+ * a still-open child (including survivors of the bounded post-report stop,
+ * #410) must not report final either. While not there yet, `eof` is
  * false even with an empty `chunk`, so a UI keeps polling. An unknown task ref
  * is a client error (404), matching the other `/tasks/:ref/*` routes.
  */

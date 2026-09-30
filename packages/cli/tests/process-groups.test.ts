@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { ParleyClient } from "@useparley/core";
 import {
   cleanupHome, makeHome, makeGitRepo, readDiscovery, runCli,
   waitForState, writeFiles,
@@ -69,6 +70,9 @@ it.each([false, true])("fix (fresh=%s) blocks on an earlier task's persisted gro
   expect(restarted.stderr).toContain(`process group ${group}`);
   expect(readDiscovery(home)!.pid).not.toBe(old.pid);
   expect(live(worker)).toBe(true);
+  const attempts = JSON.parse((await runCli(["status", "--all", "--json"], home)).stdout);
+  expect(attempts).toHaveLength(1);
+  expect(attempts[0]).toMatchObject({ task_id: parentId, attempt: 1, resumed: false });
 
   process.kill(worker, "SIGKILL");
   await waitFor(() => !live(worker));
@@ -76,8 +80,48 @@ it.each([false, true])("fix (fresh=%s) blocks on an earlier task's persisted gro
   const fixed = await runCli(args, home);
   expect(fixed.code, fixed.stderr).toBe(0);
   const ack = JSON.parse(fixed.stdout);
+  expect(ack.attempt).toBe(2);
   expect(ack.resumed).toBe(!fresh);
   await waitForState(home, ack.task_id, "failed");
+});
+
+it.each([false, true])("report fallback stops the group before completed and resumed fix (ignoreTerm=%s, #410)", async (ignoreTerm) => {
+  const report = { summary: "accepted result", outcome: "success", files_changed: [] };
+  const repo = makeGitRepo([
+    ...(ignoreTerm ? [{ ignore_sigterm: true }] : []),
+    { emit: { type: "session", session_id: "report-session" } },
+    { start_worker: true }, { sleep: 200 },
+    { emit: { type: "usage", input_tokens: 11, output_tokens: 3 } },
+    { submit_report: report }, { sleep: 60_000 },
+  ], { ".fake-vendor.resume.json": JSON.stringify([
+    { submit_report: { ...report, summary: "resumed result" } },
+  ]) });
+  repos.push(repo);
+  const delegated = await runCli(["delegate", "-v", "fake", "report then hang"], home, {
+    cwd: repo, extraEnv: { PARLEY_REPORT_ACCEPTED_FALLBACK_MS: "200" },
+  });
+  expect(delegated.code, delegated.stderr).toBe(0);
+  const parentId = JSON.parse(delegated.stdout).task_id;
+  const parent = await waitForState(home, parentId, "completed");
+  const cwd = parent.worktree as string;
+  const vendor = Number(fs.readFileSync(path.join(cwd, "vendor.pid")));
+  const worker = Number(fs.readFileSync(path.join(cwd, "worker.pid")));
+  pids.push(vendor, worker);
+  expect(live(vendor)).toBe(false);
+  expect(live(worker)).toBe(false);
+  expect(parent.report).toEqual(report);
+  expect(parent.usage).toEqual({ input_tokens: 11, output_tokens: 3 });
+  const client = new ParleyClient({ baseUrl: `http://127.0.0.1:${readDiscovery(home)!.port}` });
+  expect((await client.logs(parentId, 0)).eof).toBe(true);
+  const fixed = await runCli(["fix", parentId, "continue"], home);
+  expect(fixed.code, fixed.stderr).toBe(0);
+  const ack = JSON.parse(fixed.stdout);
+  expect(ack.resumed).toBe(true);
+  const child = await waitForState(home, ack.task_id, "completed");
+  expect(child.session_id).toBe("report-session");
+  expect(child.report).toEqual({ ...report, summary: "resumed result" });
+  expect(live(vendor)).toBe(false);
+  expect(live(worker)).toBe(false);
 });
 
 it("cancel preserves its CLI envelope and returns only after the worker stops", async () => {

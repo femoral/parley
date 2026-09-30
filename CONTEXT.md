@@ -35,6 +35,10 @@ human/agent driving parley is the **orchestrator**.
 - **Task state** — exact vocabulary: `pending`, `running`, `awaiting_answer`,
   `stalled`, `completed`, `failed`, `cancelled`. Terminal states: `completed`,
   `failed`, `cancelled`.
+- **Completed task** — a task whose report was accepted and whose vendor
+  workload has exited, or whose surviving processes were reported. Survivors
+  block any fresh or resumed `fix` in the attempt chain until they exit
+  (ADR-0039).
 - **Cancelled task** — a task stopped by the orchestrator whose process group
   is empty, or whose surviving members were reported. Survivors block workspace
   reuse by `fix` until they exit (ADR-0036).

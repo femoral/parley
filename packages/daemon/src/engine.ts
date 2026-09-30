@@ -358,8 +358,8 @@ const RUNNER_PROGRESS_FILE = "runner-progress.json";
 /**
  * After `submit_report` is accepted the task stays `running` until the vendor
  * stream closes, so the final usage event can land in the same DB update as
- * `completed` (#72). If the child never exits, complete with best-effort usage
- * after this window — generous enough for trailing events (e.g. codex's
+ * `completed` (#72). If the child never exits, stop its group then complete
+ * with best-effort usage — generous enough for trailing events (e.g. codex's
  * `turn.completed`), short enough that a hung child does not park `watch`
  * for minutes. Override via `PARLEY_REPORT_ACCEPTED_FALLBACK_MS` for tests.
  */
@@ -864,17 +864,19 @@ export class TaskEngine {
   private readonly cancelling = new Set<string>();
   private readonly inFlightCancels = new Map<string, Promise<TaskRow>>();
   private readonly resuming = new Set<string>();
-  /** Per-workspace, per-attempt-chain reservations bridge checks through pgid persistence. */
-  private readonly workspaceReservations = new Map<string, { taskId: string }>();
+  /** Per-attempt-chain reservations bridge checks through pgid persistence. */
+  private readonly attemptChainReservations = new Map<string, { taskId: string }>();
   /** Pending fix/answer preparations release their ownership on spawn, failure or cancel. */
   private readonly spawnWorkspaceReservations = new Map<string, () => void>();
   private readonly cancellingRuns = new Set<string>();
   private shutdownStop: Promise<void> | undefined;
   /**
    * Fallback timers armed when a report is accepted while the vendor child is
-   * still live (#72). Fire `completeAcceptedReport` if the stream never closes.
+   * still live (#72). Stop its group if the stream never closes (#410).
    */
   private readonly reportFallbackTimers = new Map<string, NodeJS.Timeout>();
+  /** Stream close must not publish completion before a fallback group stop finishes. */
+  private readonly reportFallbackStops = new Set<string>();
   /**
    * Per-task runner heartbeat timers (#111): re-armed on each lease/heartbeat;
    * fire `fail` with a runner-lost error when the window elapses.
@@ -1360,8 +1362,8 @@ export class TaskEngine {
 
   /**
    * Whether a vendor child is still live for this task. Normally `completed`
-   * is committed only at stream close (#72), but the post-report fallback can
-   * flip the row while the child is still running — so this is the
+   * is committed at stream close (#72) or after the fallback group stop (#410).
+   * A stop deadline can still leave survivors, so this remains the
    * authoritative "no more log bytes can land" signal, not the row state alone
    * (see `handleLogs`'s `eof` computation).
    */
@@ -2077,8 +2079,8 @@ export class TaskEngine {
       branch = resolved.branch;
       baseSha = resolved.baseSha;
       recreatedWorktree = resolved.recreated;
-      releaseWorkspace = this.reserveWorkspace(workingDir, id, parent.id);
-      await this.assertWorkspaceGroupsEmpty(workingDir, parent.id);
+      releaseWorkspace = this.reserveAttemptChain(id, parent.id);
+      await this.assertAttemptChainGroupsEmpty(parent.id);
       if (this.shuttingDown || !this.db.isOpen) throw new DelegateError("daemon is shutting down");
       // Vendor sessions may stay bound to their original directory (#407).
       // Recreated workspaces use the same blank-session path as --fresh.
@@ -2235,17 +2237,17 @@ export class TaskEngine {
   }
 
   /** Acquire before yielding; a contender cannot pass a check before pgid persistence. */
-  private reserveWorkspace(workingDir: string, taskId: string, chainMemberId = taskId): () => void {
+  private reserveAttemptChain(taskId: string, chainMemberId = taskId): () => void {
     const chain = collectAttemptChain(listTasks(this.db), chainMemberId);
-    const key = JSON.stringify([path.resolve(workingDir), chain[0]?.id ?? chainMemberId]);
-    const owner = this.workspaceReservations.get(key);
+    const key = chain[0]?.id ?? chainMemberId;
+    const owner = this.attemptChainReservations.get(key);
     if (owner) {
       throw new WorkspaceReuseError(`workspace reuse blocked by task ${owner.taskId}: vendor spawn is in progress`);
     }
     const reservation = { taskId };
-    this.workspaceReservations.set(key, reservation);
+    this.attemptChainReservations.set(key, reservation);
     return () => {
-      if (this.workspaceReservations.get(key) === reservation) this.workspaceReservations.delete(key);
+      if (this.attemptChainReservations.get(key) === reservation) this.attemptChainReservations.delete(key);
     };
   }
 
@@ -2261,12 +2263,9 @@ export class TaskEngine {
   }
 
   /** State is not evidence of exit: earlier attempts in this chain can still be live. */
-  private async assertWorkspaceGroupsEmpty(workingDir: string, chainMemberId: string, taskId?: string): Promise<void> {
-    const key = path.resolve(workingDir);
+  private async assertAttemptChainGroupsEmpty(chainMemberId: string, taskId?: string): Promise<void> {
     for (const earlier of collectAttemptChain(listTasks(this.db), chainMemberId)) {
       if (earlier.id === taskId || earlier.process_group_id === null) continue;
-      if ((earlier.cwd === null || path.resolve(earlier.cwd) !== key) &&
-          (earlier.worktree === null || path.resolve(earlier.worktree) !== key)) continue;
       if ((await liveGroupPids(earlier.process_group_id))?.length !== 0) {
         throw new WorkspaceReuseError(
           `workspace reuse blocked by task ${earlier.id}: process group ${earlier.process_group_id} still has live members`,
@@ -2829,7 +2828,7 @@ export class TaskEngine {
     taskId: string,
     usage?: Record<string, number>,
   ): void {
-    if (this.shuttingDown || this.cancelling.has(taskId)) return;
+    if (this.shuttingDown || this.cancelling.has(taskId) || this.reportFallbackStops.has(taskId)) return;
     this.clearReportFallback(taskId);
     this.clearRunnerHeartbeat(taskId);
     this.admitted.delete(taskId);
@@ -3012,11 +3011,31 @@ export class TaskEngine {
     this.clearReportFallback(taskId);
     const timer = setTimeout(() => {
       this.reportFallbackTimers.delete(taskId);
-      // Best-effort usage already on the row (possibly null).
-      this.completeAcceptedReport(taskId);
+      void this.finishReportFallback(taskId).catch((err: unknown) => {
+        this.appendTaskDiag(taskId, `report fallback stop failed: ${errorMessage(err)}`);
+      });
     }, reportAcceptedFallbackMs());
     timer.unref();
     this.reportFallbackTimers.set(taskId, timer);
+  }
+
+  private async finishReportFallback(taskId: string): Promise<void> {
+    if (this.shuttingDown || !this.db.isOpen || this.cancelling.has(taskId)) return;
+    const task = getTask(this.db, taskId);
+    if (!task || isTerminalState(task.state) || task.report === null) return;
+    this.reportFallbackStops.add(taskId);
+    try {
+      // Reuse cancel/stall's bounded group stop, including survivor diagnostics.
+      await this.stopChild(taskId);
+    } finally {
+      this.reportFallbackStops.delete(taskId);
+    }
+    if (this.shuttingDown || !this.db.isOpen) return;
+    // Trailing usage is persisted by the stream handler even during the stop.
+    this.completeAcceptedReport(taskId);
+    if (!this.hasLiveChild(taskId) && getTask(this.db, taskId)?.process_group_id === null) {
+      this.maybeAutoRemoveWorktree(taskId);
+    }
   }
 
   private clearReportFallback(taskId: string): void {
@@ -3246,8 +3265,7 @@ export class TaskEngine {
         }
       };
       try {
-        const workingDir = task.worktree ?? task.cwd ?? process.cwd();
-        releaseWorkspace = this.reserveWorkspace(workingDir, task.id);
+        releaseWorkspace = this.reserveAttemptChain(task.id);
         this.spawnWorkspaceReservations.set(task.id, releaseResume);
         const adapter = this.adapterForTask(task);
         if (!adapter) {
@@ -5609,11 +5627,10 @@ export class TaskEngine {
     if (live.parent_task_id !== null) {
       // Reserve before composing TASK.md or calling the adapter. A queued loser
       // must not overwrite the winner's brief while the liveness check yields.
-      const workingDir = live.worktree ?? live.cwd ?? process.cwd();
       const releaseWorkspace = this.spawnWorkspaceReservations.get(live.id)
-        ?? this.trackSpawnWorkspace(live.id, this.reserveWorkspace(workingDir, live.id));
+        ?? this.trackSpawnWorkspace(live.id, this.reserveAttemptChain(live.id));
       try {
-        await this.assertWorkspaceGroupsEmpty(workingDir, live.id, live.id);
+        await this.assertAttemptChainGroupsEmpty(live.id, live.id);
         if (this.shuttingDown || !this.db.isOpen || this.cancelling.has(live.id) ||
             isTerminalState(getTask(this.db, live.id)!.state)) return;
 
