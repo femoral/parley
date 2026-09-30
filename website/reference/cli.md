@@ -113,7 +113,10 @@ Use `watch t1 t2` to wait on several tasks.
 `task_id`, `logs_dir`, and `posture`, plus `cache_hit`, attempt and queue
 fields, `session`, `eval_detail`, `attempts`, and decoded inspector fields
 such as `prompt`, `launch_command`, and `eval_answers`. `id` is a deprecated
-alias equal to `task_id`. Looking up by name returns the same object. Bare
+alias equal to `task_id`. Envelope fields come back decoded: `report_schema`
+is a JSON object (the default schema when none was given), not the stored
+string. Looking up by name returns the same object. Filter flags such as
+`--vendor` narrow the bare table only; they never hide a named task. Bare
 `status --json` still returns an array of task envelopes without `id` or the
 detail sections.
 

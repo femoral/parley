@@ -457,6 +457,10 @@ describe("status", () => {
     const byId = JSON.parse((await runCli(["status", "t1", "--json"], home)).stdout);
     const byName = JSON.parse((await runCli(["status", "fix-auth", "--json"], home)).stdout);
     expect(byId).toEqual(byName);
+    // Dimension filters narrow the table only; they never hide a named task.
+    const filtered = await runCli(["status", "t1", "--json", "--vendor", "codex"], home);
+    expect(filtered.code).toBe(0);
+    expect(JSON.parse(filtered.stdout).task_id).toBe("t1");
     expect(byId.task_id).toBe("t1");
     expect(byId.id).toBe("t1");
     expect(byId.state).toBe("completed");

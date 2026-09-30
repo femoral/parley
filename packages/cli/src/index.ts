@@ -103,7 +103,7 @@ Usage:
                             the session inbox. --follow streams every transition
                             as JSONL (no ack). Exit: 0 all-done · 3
                             awaiting_answer · 4 stalled · 5 failed · 6 completed.
-  parley [list]                 Show the task table (list aliases status)
+  parley [list]                 Show the task table (alias for status)
   parley status [task] [--json] [--session <id>|latest] [--all]
                             Show tasks, or one (id or name). Bare status
                             narrows to your orchestrator session (--session,

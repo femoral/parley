@@ -398,13 +398,9 @@ export async function runStatus(ctx: CliContext, args: string[]): Promise<number
   // Single-task path: fetch detail so Session/Eval/Attempts are complete.
   if (ref) {
     // Still need the list for name-based resolution when ref is a --name label.
-    const listParams = filtersToSearchParams(filters);
-    listParams.set("all", "true");
-    const listQs = listParams.toString();
-    const { tasks } = await daemonGet<TasksResponse>(
-      discovery,
-      listQs === "" ? "/tasks" : `/tasks?${listQs}`,
-    );
+    // Dimension filters narrow the table, not a named task: resolving through
+    // them would report an existing task as "no such task".
+    const { tasks } = await daemonGet<TasksResponse>(discovery, "/tasks?all=true");
     const match = tasks.find((t) => t.task_id === ref || t.name === ref);
     if (!match) {
       throw new UsageError(`status: no such task: ${ref}`);
