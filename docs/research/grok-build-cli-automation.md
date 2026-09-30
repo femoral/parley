@@ -48,18 +48,39 @@ Source: [mcp-servers](https://docs.x.ai/build/features/mcp-servers)
 - **No `--mcp-config`-style flag.** Per-invocation routes: (1) write `.grok/config.toml` in the worktree — documented, intended; (2) `GROK_HOME=<dir>` full isolation (config/auth/sessions/skills — must provision credentials); (3) compat files `.mcp.json`, `.claude.json`, `.cursor/mcp.json`.
 - Timeout envs: Claude-compatible `MCP_TIMEOUT` (ms) checked **before** `GROK_MCP_STARTUP_TIMEOUT_SECS` — an env already exporting `MCP_TIMEOUT` for Claude leaks into Grok children.
 
-### Project folder trust (grok 1.0.x, #408)
+### Project folder trust (grok 1.0.41, #408)
 
-Issue #408 triage confirmed on grok 1.0.41, without a model call, that the
-adapter's project config alone leaves `grok inspect --json` reporting
-`projectTrusted: false` and MCP doctor reporting the parley server as
-"folder untrusted … not started". Passing `--trust` starts the server; this
-flag is accepted with headless `-p` even though help does not list it.
+Issue #408 triage confirmed on grok 1.0.41 (4220f3b224a6), without a model
+call, that the adapter's project config alone leaves `grok inspect --json`
+reporting `projectTrusted: false` and MCP doctor reporting the parley server
+as "folder untrusted … not started". Passing the hidden top-level `--trust`
+flag on headless `-p` / `-r` starts the server even though help does not list it.
 
-Parley therefore passes `--trust` on every fresh and resumed spawn in all
-three postures, and on the inspect preflight with the child's directory and
-env. The probe checks `projectTrusted` and the parley entry in `mcpServers`;
-a mismatch produces an actionable `PARLEY-DIAG` in the task's `diag.log`.
+The follow-up verification on that same version found that
+`grok inspect --json --trust` exits 2 with `unexpected argument '--trust' found`;
+`grok mcp doctor` does not accept `--trust` either. Without the flag, inspect
+exits 0 and discovers the project config even in an untrusted directory:
+
+```json
+{
+  "projectTrusted": false,
+  "mcpServers": [{
+    "name": "parley",
+    "transport": "http",
+    "target": "http://127.0.0.1:9/mcp",
+    "source": { "type": "configToml", "path": "<task>/.grok/config.toml" }
+  }]
+}
+```
+
+The source path is absolute in real output; `<task>` is a placeholder here.
+Parley passes `--trust` on every fresh and resumed child spawn in all three
+postures. The preflight runs `grok inspect --json` with the child's directory
+and env, checking config discovery only. `projectTrusted: false` is expected
+for a fresh task directory and produces no diagnostic. A missing parley entry
+in `mcpServers` produces an actionable, non-fatal `PARLEY-DIAG` in `diag.log`.
+Absent/unrecognized server shapes stay fail-open with at most one shape-drift
+diagnostic; inspect does not prove that the child will start the server.
 
 Accepted side effects (ADR-0023): trust also enables the delegated repo's own
 grok hooks, instructions, skills and permission rules. When unsandboxed

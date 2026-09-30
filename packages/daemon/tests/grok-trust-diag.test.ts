@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,11 +25,20 @@ afterEach(() => {
 
 describe("grok project-MCP diagnostics reach the task log (#408)", () => {
   it.each([
-    { projectTrusted: false, mcpServers: [{ name: "parley" }], message: "projectTrusted=false" },
+    {
+      projectTrusted: false,
+      mcpServers: [{
+        name: "other",
+        transport: "http",
+        target: "http://127.0.0.1:9/mcp",
+        source: { type: "configToml", path: "<task>/.grok/config.toml" },
+      }],
+      message: "missing parley server",
+    },
     { projectTrusted: true, mcpServers: [], message: "missing parley server" },
   ])("persists $message from preflight in diag.log", async (probe) => {
-    // Keep all new fixture writes within the checkout; never touch vendor homes.
-    root = fs.mkdtempSync(path.join(process.cwd(), "node_modules", "parley-grok-diag-"));
+    // Private temporary fixtures; never touch operator vendor homes.
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "parley-grok-diag-"));
     const home = path.join(root, "home");
     const cwd = path.join(root, "task");
     fs.mkdirSync(home);

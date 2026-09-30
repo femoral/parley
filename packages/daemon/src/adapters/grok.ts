@@ -37,10 +37,12 @@ import { writeMaterializedFiles } from "../worktree.js";
  * `--always-approve`; the Claude/Cursor config scanners are turned off per child
  * so the user's Claude setup never bleeds into the delegated task.
  *
- * Grok 1.0.x gates project MCP on folder trust (#408). Every fresh/resumed
- * child and inspect probe passes `--trust` so the project-scoped parley hub
- * can start in an otherwise untrusted task directory. This also enables the
- * delegated repo's own grok hooks, instructions, skills and permission rules.
+ * Grok 1.0.41 (4220f3b224a6) gates project MCP on folder trust (#408).
+ * Every fresh/resumed child passes `--trust` so the project-scoped parley hub
+ * can start in an otherwise untrusted task directory. Inspect and MCP doctor
+ * cannot accept --trust; inspect checks config discovery only and may report
+ * projectTrusted=false even when it discovers parley. Child trust also enables
+ * the delegated repo's own grok hooks, instructions, skills and permission rules.
  * Unsandboxed (`full`) grok may persist a trust entry per task directory in
  * the operator's grok trust store; parley does not manage or clean up entries.
  *
@@ -88,7 +90,7 @@ const CLAUDE_SCANNER_VARS = [
 const CLAUDE_PERMISSION_IMPORT_OVERRIDE = "_GROK_CLAUDE_MARKER_OVERRIDE";
 
 /**
- * Upper bound on the preflight `grok inspect --json --trust` probe (#186/#408).
+ * Upper bound on the preflight `grok inspect --json` probe (#186/#408).
  * Most failure modes are still fail-open (tagged diagnostics). Sandboxed
  * postures that cannot start the child are fail-closed in prepare (#247).
  * Observed latency ~50ms.
@@ -258,29 +260,23 @@ function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-/** Fail-open tripwire for the project-scoped hub's folder-trust gate (#408). */
+/** Fail-open tripwire for project-scoped MCP config discovery (#408). */
 function grokMcpDiagnostics(inspect: Record<string, unknown>): string[] {
-  const diagnostics: string[] = [];
-  if (inspect.projectTrusted !== true) {
-    const trusted = inspect.projectTrusted === false ? "false" : "unknown";
-    diagnostics.push(
-      `${VENDOR_DIAG_PREFIX} mcp_probe projectTrusted=${trusted} despite --trust — ` +
-      "project MCP may not start; check folder trust and grok version with " +
-      "`grok inspect --json --trust` in the task directory",
-    );
-  }
+  // Inspect cannot accept --trust (grok 1.0.41); projectTrusted=false is
+  // expected for fresh task directories and says nothing about the child.
   const servers = inspect.mcpServers;
-  const hasParley = Array.isArray(servers)
-    ? servers.some((server) => asRecord(server)?.name === "parley")
-    : asRecord(asRecord(servers)?.parley) !== undefined;
-  if (!hasParley) {
-    diagnostics.push(
-      `${VENDOR_DIAG_PREFIX} mcp_probe missing parley server despite --trust — ` +
-      "submit_report and ask_orchestrator may be unavailable; check " +
-      "`.grok/config.toml` and `grok inspect --json --trust` in the task directory",
-    );
+  if (!Array.isArray(servers) || servers.some((server) => typeof asRecord(server)?.name !== "string")) {
+    return [
+      `${VENDOR_DIAG_PREFIX} mcp_probe unrecognized mcpServers shape — ` +
+      "project config discovery could not be checked",
+    ];
   }
-  return diagnostics;
+  if (servers.some((server) => asRecord(server)?.name === "parley")) return [];
+  return [
+    `${VENDOR_DIAG_PREFIX} mcp_probe missing parley server — ` +
+    "submit_report and ask_orchestrator may be unavailable; check " +
+    "`.grok/config.toml` and `grok inspect --json` in the task directory",
+  ];
 }
 
 function isTomlTable(value: TomlValue | undefined): value is TomlTable {
@@ -913,8 +909,9 @@ export function createGrokAdapter(env: NodeJS.ProcessEnv = process.env): VendorA
   }
 
   /**
-   * Preflight probe (#186 / #247 / #408): run `grok inspect --json --trust`
-   * with the child's exact cwd and env posture, including its trust flag.
+   * Preflight probe (#186 / #247 / #408): run `grok inspect --json`
+   * with the child's exact cwd and env posture. Grok 1.0.41 (4220f3b224a6)
+   * rejects --trust on inspect; only the fresh/resumed child gets that flag.
    *
    * Callers must materialize {@link files} into `task.cwd` first (#334) so a
    * sandboxed inspect sees `.grok/sandbox.toml` (and project config) the same
@@ -930,13 +927,14 @@ export function createGrokAdapter(env: NodeJS.ProcessEnv = process.env): VendorA
    *    error. Grok's inspect path *is* the child's startup path for the
    *    sandbox, so a refuse-to-start here would otherwise become an opaque
    *    child exit with empty stdout.
-   * 3. Project-MCP tripwire (#408): report an untrusted project or missing
-   *    parley server despite `--trust`. Fail-open with actionable diagnostics.
+   * 3. Project-MCP config discovery (#408): report a missing parley server
+   *    in mcpServers. Ignore projectTrusted=false (expected in a fresh cwd);
+   *    missing/unrecognized server shapes get one fail-open drift diagnostic.
    */
   async function permissionProbe(task: TaskSpec, childEnv: Record<string, string>): Promise<string[]> {
     let stdout: string;
     try {
-      stdout = await runProbe(bin, ["inspect", "--json", "--trust"], {
+      stdout = await runProbe(bin, ["inspect", "--json"], {
         cwd: task.cwd,
         // Mirror the engine's spawn env exactly ({...process.env, ...plan.env})
         // so the probe sees the child's posture, not the daemon's.

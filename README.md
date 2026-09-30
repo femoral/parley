@@ -151,6 +151,9 @@ the full story.
 | `pi` | approximate (--tools read-only allowlist) | none (default tools; no write sandbox) | enforced (default tools; unrestricted as requested) | refused (prepare refuses (#107)) |
 <!-- enforcement-matrix:end -->
 
+Grok child spawns pass `--trust` in every posture. This also enables the
+delegated repo's own grok hooks, instructions, skills and permission rules.
+
 Adapters that declare a need for writable worktree git metadata (private
 gitdir + common gitdir on the spawn spec; `parley info` prints this per
 vendor):

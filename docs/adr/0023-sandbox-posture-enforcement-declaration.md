@@ -13,11 +13,17 @@ Every adapter accepts the normalized posture surface (`--sandbox read-only|works
 - grok's `workspace` declaration is set from a *measured* re-run of the above-root probe after the #278 gitdir-profile fix lands — not from assumption.
 - **Grok project trust (#408).** Every fresh/resumed grok spawn, in every
   posture, passes `--trust`: grok 1.0.x otherwise refuses to start the
-  project-scoped parley MCP server in an untrusted task directory. The inspect
-  preflight uses the same trust flag, directory and env, and emits a non-fatal
-  `PARLEY-DIAG` when the project remains untrusted or the parley server is
-  missing. Trust also enables the delegated repo's own grok hooks,
-  instructions, skills and permission rules. Under `full` (`GROK_SANDBOX=off`),
+  project-scoped parley MCP server in an untrusted task directory. Verified
+  on grok 1.0.41 (4220f3b224a6): headless `-p` / `-r` accepts the hidden
+  top-level flag, but `grok inspect --json --trust` exits 2 with an unexpected
+  argument error; `grok mcp doctor` cannot take it either. The inspect preflight
+  therefore uses `grok inspect --json` with the child's directory and env to
+  check config discovery only. It can discover parley in `mcpServers` (an
+  array of `{name, transport, target, source}`) while `projectTrusted` is false;
+  this is expected and produces no diagnostic. A missing parley entry emits
+  a non-fatal `PARLEY-DIAG`; absent/unrecognized server shapes stay fail-open
+  with at most one shape-drift diagnostic. Trust also enables the delegated
+  repo's own grok hooks, instructions, skills and permission rules. Under `full` (`GROK_SANDBOX=off`),
   grok may persist a trust entry per task directory in the operator's grok
   trust store. These side effects are accepted; the OS sandbox declaration
   still describes the requested posture, and trust-entry cleanup is out of
