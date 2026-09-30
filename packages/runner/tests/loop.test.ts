@@ -85,7 +85,7 @@ afterEach(async () => {
 });
 
 describe("runner loop integration", () => {
-  it("zero-config: managed mirror, worktree, push branch, complete via report", async () => {
+  it.each([false, true])("zero-config: managed mirror, worktree, push branch, complete via report (oversized fix=%s)", async (oversizedFix) => {
     const home = tmp("parley-runner-home-");
     fs.writeFileSync(
       path.join(home, "parley.json"),
@@ -148,7 +148,14 @@ describe("runner loop integration", () => {
       contexts: [{ name: "hint.md", contents: "be thorough\n" }],
     });
     expect(created.status).toBe(201);
-    const taskId = (created.body as { task_id: string }).task_id;
+    let taskId = (created.body as { task_id: string }).task_id;
+    const fixBrief = "OVERSIZED_FIX_MARKER " + "é".repeat(100_000);
+    if (oversizedFix) {
+      expect((await json(base, "POST", `/tasks/${taskId}/cancel`, {})).status).toBe(200);
+      const fixed = await json(base, "POST", `/tasks/${taskId}/fix`, { prompt: fixBrief, fresh: true });
+      expect(fixed.status).toBe(201);
+      taskId = (fixed.body as { task_id: string }).task_id;
+    }
 
     const worktreesDir = tmp("parley-runner-wts-");
     const loop = new RunnerLoop({
@@ -167,6 +174,8 @@ describe("runner loop integration", () => {
       log: () => {
         /* quiet in tests */
       },
+      // Retain only this fixture's runner checkout to inspect TASK.md.
+      host: oversizedFix ? { removeWorktree: () => {} } : undefined,
     });
 
     const runPromise = loop.run();
@@ -189,7 +198,7 @@ describe("runner loop integration", () => {
     await runPromise;
 
     expect(row).not.toBeNull();
-    expect(row!.state).toBe("completed");
+    expect(row!.state, row!.error ?? "").toBe("completed");
     expect(JSON.parse(row!.report!)).toMatchObject({
       summary: "remote done",
       outcome: "success",
@@ -212,7 +221,21 @@ describe("runner loop integration", () => {
     // Events landed in the daemon log.
     const logPath = path.join(home, "tasks", taskId, "vendor.jsonl");
     expect(fs.existsSync(logPath)).toBe(true);
-    expect(fs.readFileSync(logPath, "utf8")).toContain("remote-sess");
+    const log = fs.readFileSync(logPath, "utf8");
+    expect(log).toContain("remote-sess");
+    const hello = JSON.parse(log.split("\n").find((line) => line.includes('"hello"'))!);
+    if (oversizedFix) {
+      expect(Buffer.byteLength(hello.prompt)).toBeLessThan(64 * 1024);
+      expect(hello.prompt).toContain(".parley/TASK.md");
+      expect(hello.prompt).toContain(".parley/context/hint.md");
+      expect(hello.prompt).not.toContain("OVERSIZED_FIX_MARKER");
+      const brief = fs.readFileSync(path.join(hello.cwd, ".parley/TASK.md"), "utf8");
+      expect(brief).toContain("## Original brief");
+      expect(brief).toContain("run remotely");
+      expect(brief).toContain(fixBrief);
+    } else {
+      expect(hello.prompt).toContain("run remotely");
+    }
   }, 30_000);
 
   it("repos override still routes to an operator-managed clone", async () => {

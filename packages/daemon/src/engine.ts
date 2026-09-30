@@ -188,6 +188,7 @@ import {
 import {
   materializeChildHub,
   materializeContext,
+  snapshotWorkspaceContext,
   readProjectClassification,
   readEvalEnabled,
   readProjectTaskTypes,
@@ -1862,30 +1863,31 @@ export class TaskEngine {
       throw new DelegateError(`invalid project config: ${errorMessage(err)}`);
     }
 
-    if (!isRemote && !deferLocalMirror) {
-      // Task context rides the workspace, not the prompt (spec §7): the brief and
-      // any `--context` files land under `.parley/`, which the worktree already
-      // git-excludes. Roll a worktree back if this fails so nothing leaks untracked.
-      try {
+    // Task context rides the workspace, not the prompt (spec §7). Roll the
+    // worktree back if either materialization or durable persistence fails.
+    try {
+      if (!isRemote && !deferLocalMirror) {
         materializeContext(workingDir, request.prompt, request.contexts);
-      } catch (err) {
-        if (worktreePath !== null) {
-          try {
-            removeWorktree(repo, worktreePath);
-          } catch {
-            /* best-effort rollback; the materialization error is the one that matters */
-          }
-        }
-        throw new DelegateError(`failed to materialize task context: ${errorMessage(err)}`);
       }
-    }
-    if (request.contexts.length > 0 || isRemote || deferLocalMirror) {
       // Every task keeps its own snapshot so fix can restore it after cleanup.
-      this.writeRunnerMeta(id, {
-        contexts: request.contexts,
-        base_ref: request.baseRef,
-        local_mirror: null,
-      });
+      // Worktree tasks write one even when empty: a missing snapshot is how
+      // fix recognizes a pre-snapshot task whose inputs live in the checkout.
+      if (request.contexts.length > 0 || isRemote || deferLocalMirror || worktreePath !== null) {
+        this.writeRunnerMeta(id, {
+          contexts: request.contexts,
+          base_ref: request.baseRef,
+          local_mirror: null,
+        });
+      }
+    } catch (err) {
+      if (worktreePath !== null) {
+        try {
+          removeWorktree(repo, worktreePath);
+        } catch {
+          /* best-effort rollback; the context error is the one that matters */
+        }
+      }
+      throw new DelegateError(`failed to materialize task context: ${errorMessage(err)}`);
     }
 
     // Repo identity (#313): key + exact fetch URL from origin; local path is
@@ -2025,7 +2027,7 @@ export class TaskEngine {
     let canResume = false;
 
     const id = nextTaskId(this.db);
-    const parentMeta = this.readRunnerMeta(parent.id);
+    const parentMeta = this.readRunnerMeta(parent.id, id);
     // Validate / recreate the inherited workspace before materializing context
     // (#180). Never let mkdir-on-materialize revive a cleaned worktree path as
     // an empty non-git directory.
@@ -2065,6 +2067,16 @@ export class TaskEngine {
         }
       }
 
+      if (
+        this.inheritedPlacement(parent) !== "remote" &&
+        worktreePath !== null && !recreatedWorktree &&
+        !fs.existsSync(this.runnerMetaPath(parent.id))
+      ) {
+        // Old worktree tasks kept their only copy in the checkout. A --cwd
+        // directory may hold another task's inputs, so never adopt it here.
+        parentMeta.contexts = snapshotWorkspaceContext(workingDir);
+      }
+
       const brief = canResume
         ? request.prompt
         : composeFreshFixBody(collectAttemptChain(listTasks(this.db), parent.id), request.prompt);
@@ -2072,7 +2084,24 @@ export class TaskEngine {
       if (this.inheritedPlacement(parent) !== "remote") {
         materializeContext(workingDir, brief, parentMeta.contexts);
       }
-      this.writeRunnerMeta(id, parentMeta);
+      const fixMeta: RunnerMeta = {
+        contexts: parentMeta.contexts,
+        base_ref: parentMeta.base_ref,
+        local_mirror: parentMeta.local_mirror ? {
+          repo_local: parentMeta.local_mirror.repo_local,
+          source: parentMeta.local_mirror.source,
+          // A reused checkout performs no preflight. Keep pre-#409 behavior:
+          // fixes neither publish on completion nor delete the parent's ref.
+          push_to_origin: false,
+          preflight_pushed: false,
+        } : null,
+      };
+      if (
+        fixMeta.contexts.length > 0 || fixMeta.local_mirror !== null ||
+        this.inheritedPlacement(parent) === "remote" || worktreePath !== null
+      ) {
+        this.writeRunnerMeta(id, fixMeta);
+      }
     } catch (err) {
       if (recreatedWorktree && worktreePath !== null && parent.repo !== null) {
         try {
@@ -3674,10 +3703,17 @@ export class TaskEngine {
   private writeRunnerMeta(taskId: string, meta: RunnerMeta): void {
     const dir = taskLogDir(this.paths, taskId);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(this.runnerMetaPath(taskId), `${JSON.stringify(meta)}\n`);
+    const file = this.runnerMetaPath(taskId);
+    const temp = `${file}.tmp.${process.pid}`;
+    try {
+      fs.writeFileSync(temp, `${JSON.stringify(meta)}\n`);
+      fs.renameSync(temp, file);
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
   }
 
-  private readRunnerMeta(taskId: string): RunnerMeta {
+  private readRunnerMeta(taskId: string, diagnosticTaskId = taskId): RunnerMeta {
     try {
       const raw = fs.readFileSync(this.runnerMetaPath(taskId), "utf8");
       const parsed = JSON.parse(raw) as RunnerMeta;
@@ -3687,7 +3723,13 @@ export class TaskEngine {
         local_mirror:
           parsed.local_mirror !== undefined ? parsed.local_mirror : null,
       };
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        this.appendTaskDiag(
+          diagnosticTaskId,
+          `context snapshot for task ${taskId} could not be read; inherited contexts are unavailable: ${errorMessage(err)}`,
+        );
+      }
       return { contexts: [], base_ref: null, local_mirror: null };
     }
   }

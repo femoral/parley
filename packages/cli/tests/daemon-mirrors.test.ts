@@ -73,6 +73,53 @@ async function waitTerminal(
 }
 
 describe("daemon mirror execution (#318)", () => {
+  it.each(["failed", "completed"])("a %s fix preserves its mirror parent's published commit (#409)", async (state) => {
+    await bootDaemon();
+    const bare = fs.mkdtempSync(path.join(os.tmpdir(), "parley-fix-published-"));
+    repos.push(bare);
+    execFileSync("git", ["init", "--bare", "-b", "main"], { cwd: bare, stdio: "ignore" });
+    const repo = makeGitRepo([
+      { write_file: { path: "parent.txt", contents: "published work" } },
+      { git_commit: { message: "publish parent work" } },
+      { submit_report: { summary: "published parent", outcome: "success", files_changed: ["parent.txt"] } },
+    ], {}, { origin: bare });
+    repos.push(repo);
+    git(repo, ["push", "-u", "origin", "main"]);
+    const discovery = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"));
+    const daemonUrl = discovery.url ?? `http://127.0.0.1:${discovery.port}`;
+    const created = await fetch(`${daemonUrl}/tasks`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        prompt: "publish mirror work", vendor: "fake",
+        cwd: path.join(home, "absent-client-checkout"), use_worktree: true,
+        repo_fetch_url: bare, base_sha: git(repo, ["rev-parse", "HEAD"]),
+        contexts: [{ name: "spec.md", contents: "original context\n" }],
+      }),
+    });
+    expect(created.status).toBe(201);
+    const parentId = ((await created.json()) as { task_id: string }).task_id;
+    const parent = await waitTerminal(parentId);
+    expect(parent.state, parent.error ?? "").toBe("completed");
+    const ref = `refs/heads/${parent.branch}`;
+    const publishedCommit = git(bare, ["rev-parse", ref]);
+    git(parent.worktree!, ["switch", parent.branch!]);
+    fs.writeFileSync(path.join(parent.worktree!, ".fake-vendor.json"), JSON.stringify([
+      { write_file: { path: "fix.txt", contents: "fix work" } },
+      { git_commit: { message: "fix work" } },
+      state === "failed" ? { exit: 1 } : {
+        submit_report: { summary: "fixed", outcome: "success", files_changed: ["fix.txt"] },
+      },
+    ]));
+
+    const fixed = await runCli(["fix", "--fresh", parentId, "fix published work"], home);
+    expect(fixed.code, fixed.stderr).toBe(0);
+    const fixId = JSON.parse(fixed.stdout).task_id as string;
+    const row = await waitTerminal(fixId);
+    expect(row.state, row.error ?? "").toBe(state);
+    expect(git(row.worktree!, ["rev-parse", "HEAD"])).not.toBe(publishedCommit);
+    expect(git(bare, ["rev-parse", ref])).toBe(publishedCommit);
+  });
+
   it.each([false, true])("fix inherits context in a local mirror (cleaned=%s) (#409)", async (cleaned) => {
     await bootDaemon();
     const bare = fs.mkdtempSync(path.join(os.tmpdir(), "parley-fix-origin-"));

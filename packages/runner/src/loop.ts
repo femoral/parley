@@ -732,7 +732,12 @@ function fullPrompt(
     vendorId: options.vendorId ?? null,
     profileName: options.profileName ?? null,
   });
-  return assembleChildPrompt(preamble, operator, brief);
+  // The complete lease brief is already in TASK.md. Match the daemon's 32 KiB
+  // continuation threshold so composed fix history cannot exceed argv limits.
+  const body = Buffer.byteLength(brief) > 32 * 1024
+    ? "Read the full task brief in `.parley/TASK.md`."
+    : brief;
+  return assembleChildPrompt(preamble, operator, body);
 }
 
 function applyLeaseEnv(plan: SpawnPlan, lease: RunnerLeaseSpec): SpawnPlan {

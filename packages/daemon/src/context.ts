@@ -27,6 +27,26 @@ export interface ContextFile {
 /** Directory name parley materializes task context under, inside the workspace. */
 export const PARLEY_DIR = ".parley";
 
+/** Snapshot a legacy worktree's materialized files before a fix clears them. */
+export function snapshotWorkspaceContext(dir: string): ContextFile[] {
+  const contextDir = path.join(dir, PARLEY_DIR, "context");
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(contextDir, { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+  return entries
+    .filter((entry) => entry.isFile())
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((entry) => ({
+      name: entry.name,
+      contents: fs.readFileSync(path.join(contextDir, entry.name)).toString("base64"),
+      encoding: "base64",
+    }));
+}
+
 /**
  * Materialize a task's context on disk under `<dir>/.parley/` (spec §7): the
  * caller's brief as `TASK.md`, and each `--context` file under `context/`.
