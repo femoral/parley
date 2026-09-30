@@ -50,6 +50,10 @@ human/agent driving parley is the **orchestrator**.
   (the only wait primitive; ADR-0008).
 - **Report envelope** — the schema-validated result object a completed task
   hands back (worktree path, branch, report body).
+- **Task context** — the supporting files supplied with `--context` on the
+  first delegation, inherited unchanged by every `parley fix` attempt in its
+  chain. Each attempt retains its own copy until its logs expire, independently
+  of workspace cleanup (ADR-0036).
 - **Untouched worktree** — the auto-remove predicate: no commit past
   `base_sha`, nothing uncommitted or untracked, **and no child-authored
   ignored artifact**. Anything else is *touched* and is retained for the

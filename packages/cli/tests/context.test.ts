@@ -67,6 +67,46 @@ function hellos(home: string, taskId: string): Record<string, unknown>[] {
 }
 
 describe("context materialization (spec §7)", () => {
+  it.each([false, true])("inherits text and binary context on a fresh fix (cleaned=%s) (#409)", async (cleaned) => {
+    const src = repo([
+      { write_file: { path: "keep.txt", contents: "x" } },
+      { exit: 1 },
+    ]);
+    const text = Buffer.from("# Original context\n");
+    const binary = Buffer.from([0, 0xff, 0x80, 10, 13]);
+    const files = [contextFile("spec.md", text), contextFile("archive.bin", binary)];
+    const delegated = await runCli([
+      "delegate", "-v", "fake",
+      ...files.flatMap((file) => ["--context", file]), "read the original context",
+    ], home, { cwd: src });
+    expect(delegated.code, delegated.stderr).toBe(0);
+    const parentId = JSON.parse(delegated.stdout).task_id as string;
+    await waitForState(home, parentId, "failed");
+    const parentWt = worktreePath(parentId, src);
+    if (cleaned) {
+      const clean = await runCli(["clean", "--force", parentId], home);
+      expect(clean.code, clean.stderr).toBe(0);
+      expect(fs.existsSync(parentWt)).toBe(false);
+    }
+
+    const result = await runCli(["fix", "--fresh", parentId, "fix the failure"], home);
+    expect(result.code, result.stderr).toBe(0);
+    const fixId = JSON.parse(result.stdout).task_id as string;
+    await waitForState(home, fixId, "failed");
+    const status = JSON.parse((await runCli(["status", fixId, "--json"], home)).stdout);
+    const wt = status.worktree as string;
+    expect(wt === parentWt).toBe(!cleaned);
+
+    expect(fs.readFileSync(path.join(wt, ".parley/context/spec.md"))).toEqual(text);
+    expect(fs.readFileSync(path.join(wt, ".parley/context/archive.bin"))).toEqual(binary);
+    const prompt = hellos(home, fixId)[0]!.prompt as string;
+    expect(prompt).toContain(".parley/context/spec.md");
+    expect(prompt).toContain(".parley/context/archive.bin");
+    const brief = fs.readFileSync(path.join(wt, ".parley/TASK.md"), "utf8");
+    expect(brief).toContain("read the original context");
+    expect(brief).toContain("fix the failure");
+  });
+
   it("carries mixed binary and text context byte-for-byte", async () => {
     const cwd = taskDir([{ submit_report: REPORT }]);
     const archive = gzipSync(Buffer.from("archive contents\n"));

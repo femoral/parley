@@ -527,6 +527,44 @@ describe("runner lease", () => {
 });
 
 describe("runner heartbeat / events / branch / fail", () => {
+  it.each([true, false])("fix leases inherit contexts without a daemon-side workspace (leased=%s) (#409)", async (leased) => {
+    const home = makeHome();
+    const { base } = await boot(home);
+    const repo = makeGitRepo();
+    repos.push(repo);
+    const contexts = [
+      { name: "spec.md", contents: "original context\n" },
+      { name: "archive.bin", contents: "AP+ACg0=", encoding: "base64" },
+    ];
+    const { task_id } = await createRunnerTask(base, repo, { contexts, runner: leased ? "gpu" : null });
+    if (leased) {
+      await json(base, "POST", "/runner/lease", { runner: "gpu" }, auth);
+      const failed = await json(base, "POST", `/runner/tasks/${task_id}/fail`, {
+        runner: "gpu", error: "fixture failure",
+      }, auth);
+      expect(failed.status).toBe(200);
+    } else {
+      const cancelled = await json(base, "POST", `/tasks/${task_id}/cancel`, {});
+      expect(cancelled.status).toBe(200);
+    }
+    // The client checkout need not exist on the daemon when a runner fixes it.
+    fs.rmSync(repo, { recursive: true, force: true });
+
+    const fixed = await json(base, "POST", `/tasks/${task_id}/fix`, {
+      prompt: "fix the failure", fresh: true,
+    });
+    expect(fixed.status).toBe(201);
+    const fixId = (fixed.body as { task_id: string }).task_id;
+    const lease = await json(base, "POST", "/runner/lease", { runner: "gpu" }, auth);
+    expect(lease.status).toBe(200);
+    expect((lease.body as { task_id: string }).task_id).toBe(fixId);
+    expect((lease.body as { contexts: unknown }).contexts).toEqual(contexts);
+    expect((lease.body as { prompt: string }).prompt).toContain("do the remote thing");
+    expect((lease.body as { prompt: string }).prompt).toContain("fix the failure");
+    expect((lease.body as { prompt: string }).prompt).not.toContain(`### Attempt 2 (${fixId})`);
+    expect(fs.existsSync(repo)).toBe(false);
+  });
+
   it("fails a silent leased task when heartbeat window elapses", async () => {
     const home = makeHome();
     const { base } = await boot(home);

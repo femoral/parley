@@ -327,7 +327,7 @@ export function runnerHeartbeatTimeoutMs(): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_RUNNER_HEARTBEAT_TIMEOUT_MS;
 }
 
-/** Filename under the task log dir for contexts + base_ref of runner-affine tasks. */
+/** Durable task contexts + executor metadata, retained with the task's logs. */
 const RUNNER_META_FILE = "runner-meta.json";
 
 /**
@@ -722,7 +722,7 @@ export interface SessionBindInput {
   parentSessionId?: string | null;
 }
 
-/** Sidecar written for runner-affine tasks (contexts survive until lease). */
+/** Per-task context snapshot and executor bookkeeping, independent of workspace lifetime. */
 interface RunnerMeta {
   contexts: ContextFile[];
   base_ref: string | null;
@@ -1878,8 +1878,9 @@ export class TaskEngine {
         }
         throw new DelegateError(`failed to materialize task context: ${errorMessage(err)}`);
       }
-    } else {
-      // Persist contexts for the lease / local-mirror claim path (no workspace yet).
+    }
+    if (request.contexts.length > 0 || isRemote || deferLocalMirror) {
+      // Every task keeps its own snapshot so fix can restore it after cleanup.
       this.writeRunnerMeta(id, {
         contexts: request.contexts,
         base_ref: request.baseRef,
@@ -2024,6 +2025,7 @@ export class TaskEngine {
     let canResume = false;
 
     const id = nextTaskId(this.db);
+    const parentMeta = this.readRunnerMeta(parent.id);
     // Validate / recreate the inherited workspace before materializing context
     // (#180). Never let mkdir-on-materialize revive a cleaned worktree path as
     // an empty non-git directory.
@@ -2066,11 +2068,15 @@ export class TaskEngine {
       const brief = canResume
         ? request.prompt
         : composeFreshFixBody(collectAttemptChain(listTasks(this.db), parent.id), request.prompt);
-      materializeContext(workingDir, brief, []);
+      // Runner workspaces live on the executor host, possibly absent here.
+      if (this.inheritedPlacement(parent) !== "remote") {
+        materializeContext(workingDir, brief, parentMeta.contexts);
+      }
+      this.writeRunnerMeta(id, parentMeta);
     } catch (err) {
       if (recreatedWorktree && worktreePath !== null && parent.repo !== null) {
         try {
-          removeWorktree(parent.repo, worktreePath);
+          removeWorktree(parentMeta.local_mirror?.repo_local ?? parent.repo, worktreePath);
         } catch {
           /* best-effort rollback */
         }
@@ -2501,7 +2507,7 @@ export class TaskEngine {
     recreated: boolean;
   } {
     // Remote runners materialize on the runner host; do not recreate locally.
-    if (hasRunnerAffinity(parent)) {
+    if (this.inheritedPlacement(parent) === "remote") {
       const workingDir = parent.cwd ?? parent.repo ?? process.cwd();
       return {
         workingDir,
@@ -2532,7 +2538,7 @@ export class TaskEngine {
       const missingHint = existingPath ?? `branch ${parent.branch}`;
       try {
         const info = attachWorktree({
-          repoRoot: parent.repo!,
+          repoRoot: this.readRunnerMeta(parent.id).local_mirror?.repo_local ?? parent.repo!,
           worktreesDir: this.paths.worktrees,
           taskId: fixTaskId,
           branch: parent.branch!,
@@ -3848,7 +3854,12 @@ export class TaskEngine {
     return {
       task_id: task.id,
       name: task.name,
-      prompt: task.prompt ?? "",
+      prompt: task.parent_task_id !== null && task.resumed !== 1
+        ? composeFreshFixBody(
+            collectAttemptChain(listTasks(this.db), task.parent_task_id).filter((t) => t.id !== task.id),
+            task.prompt ?? "",
+          )
+        : task.prompt ?? "",
       vendor: task.vendor ?? "",
       model: task.model,
       effort: task.effort,
@@ -6179,10 +6190,10 @@ export class TaskEngine {
    */
   private fixResumePrompt(task: TaskRow, adapter: VendorAdapter, fixBrief: string): string {
     // Large continuations have the same per-argument OS ceiling as fresh fixes.
-    // The full fix request is already the task brief; re-materialize at spawn
-    // so a queued attempt reads its own continuation in a shared workspace.
+    // Restore the brief and inherited files at spawn, even for small requests,
+    // so a queued attempt reads its own context in a shared workspace.
     const large = Buffer.byteLength(fixBrief) > 32 * 1024;
-    if (large) materializeContext(task.cwd ?? process.cwd(), fixBrief, []);
+    materializeContext(task.cwd ?? process.cwd(), fixBrief, this.readRunnerMeta(task.id).contexts);
     return [
       this.buildPreamble(task, adapter),
       "",
@@ -6208,7 +6219,7 @@ export class TaskEngine {
         ? collectAttemptChain(listTasks(this.db), parentId).filter((t) => t.id !== task.id)
         : [];
     const body = composeFreshFixBody(chain, fixBrief);
-    materializeContext(task.cwd ?? process.cwd(), body, []);
+    materializeContext(task.cwd ?? process.cwd(), body, this.readRunnerMeta(task.id).contexts);
     return this.buildPreamble(task, adapter);
   }
 

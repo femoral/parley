@@ -73,6 +73,60 @@ async function waitTerminal(
 }
 
 describe("daemon mirror execution (#318)", () => {
+  it.each([false, true])("fix inherits context in a local mirror (cleaned=%s) (#409)", async (cleaned) => {
+    await bootDaemon();
+    const bare = fs.mkdtempSync(path.join(os.tmpdir(), "parley-fix-origin-"));
+    repos.push(bare);
+    execFileSync("git", ["init", "--bare", "-b", "main"], { cwd: bare, stdio: "ignore" });
+    const repo = makeGitRepo([
+      { write_file: { path: "keep.txt", contents: "x" } },
+      { submit_report: { summary: "mirror attempt", outcome: "success", files_changed: ["keep.txt"] } },
+    ], {}, { origin: bare });
+    repos.push(repo);
+    git(repo, ["push", "-u", "origin", "main"]);
+    const discovery = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"));
+    const daemonUrl = discovery.url ?? `http://127.0.0.1:${discovery.port}`;
+    const res = await fetch(`${daemonUrl}/tasks`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        prompt: "original mirror brief", vendor: "fake",
+        cwd: path.join(home, "absent-client-checkout"), use_worktree: true,
+        repo_fetch_url: bare, base_sha: git(repo, ["rev-parse", "HEAD"]),
+        contexts: [
+          { name: "spec.md", contents: "original context\n" },
+          { name: "archive.bin", contents: "AP+ACg0=", encoding: "base64" },
+        ],
+      }),
+    });
+    expect(res.status).toBe(201);
+    const parentId = ((await res.json()) as { task_id: string }).task_id;
+    const parent = await waitTerminal(parentId);
+    expect(parent.state, parent.error ?? "").toBe("completed");
+    expect(parent.worktree).toBeTruthy();
+    if (cleaned) {
+      const clean = await runCli(["clean", "--force", parentId], home);
+      expect(clean.code, clean.stderr).toBe(0);
+      expect(fs.existsSync(parent.worktree!)).toBe(false);
+    }
+
+    const fixed = await runCli(["fix", "--fresh", parentId, "fix mirror task"], home);
+    expect(fixed.code, fixed.stderr).toBe(0);
+    const fixId = JSON.parse(fixed.stdout).task_id as string;
+    const row = await waitTerminal(fixId);
+    expect(row.state, row.error ?? "").toBe("completed");
+    expect(row.worktree === parent.worktree).toBe(!cleaned);
+    expect(fs.readFileSync(path.join(row.worktree!, ".parley/context/spec.md"), "utf8")).toBe("original context\n");
+    expect(fs.readFileSync(path.join(row.worktree!, ".parley/context/archive.bin"))).toEqual(Buffer.from([0, 255, 128, 10, 13]));
+    const log = fs.readFileSync(path.join(home, "tasks", fixId, "vendor.jsonl"), "utf8");
+    const hello = JSON.parse(log.split("\n").find((line) => line.includes('"hello"'))!);
+    expect(hello.prompt).toContain(".parley/context/spec.md");
+    expect(hello.prompt).toContain(".parley/context/archive.bin");
+    // Each attempt must retain the mirror owner for subsequent cleanup too.
+    const clean = await runCli(["clean", "--force", fixId], home);
+    expect(clean.code, clean.stderr).toBe(0);
+    expect(fs.existsSync(row.worktree!)).toBe(false);
+  });
+
   it("remote-daemon case: missing path + fetch URL → mirror + branch on origin", async () => {
     await bootDaemon();
 
