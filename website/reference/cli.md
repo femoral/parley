@@ -104,6 +104,19 @@ transition as JSONL without acking.
 | `parley info` | effective project configuration as orchestrator prose (`--json`: the structured config it renders from) |
 | `parley prompt [--vendor <id>] [--profile <name>] [--orchestrator]` | preview the composed prompt a child would get from this cwd |
 
+`status` and its `list` alias accept at most one task ref; `logs` requires
+exactly one. Extra refs are usage errors (exit 2), naming the first extra ref.
+An unknown ref also exits 2 with `no such task`, including in JSON mode.
+Use `watch t1 t2` to wait on several tasks.
+
+`parley status <task> --json` returns one task envelope, with canonical
+`task_id`, `logs_dir`, and `posture`, plus `cache_hit`, attempt and queue
+fields, `session`, `eval_detail`, `attempts`, and decoded inspector fields
+such as `prompt`, `launch_command`, and `eval_answers`. `id` is a deprecated
+alias equal to `task_id`. Looking up by name returns the same object. Bare
+`status --json` still returns an array of task envelopes without `id` or the
+detail sections.
+
 ## Workflow runs
 
 See [Workflow runs](/guide/workflows) for the concepts.

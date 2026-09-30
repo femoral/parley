@@ -163,6 +163,14 @@ One-liner pointers — read the linked file only when its condition fires:
 
 ## When a task fails
 
+`parley status <task> --json` returns one task envelope with `task_id`,
+`logs_dir`, and `posture`, plus `session`, `eval_detail`, `attempts`, and
+decoded inspector fields (`prompt`, `launch_command`, `eval_*`). Read
+`task_id`; `id` is a deprecated alias. `status`/`list` accept at most one
+ref, and `logs` requires one; extra refs and unknown refs exit 2. Use
+`watch t1 t2` for several tasks. Bare `status --json` returns an array
+without the `id` alias or detail sections.
+
 Check the task's `error` field first (`parley status <task> --json | jq '.error'`), then `diag.log` in its `logs_dir`, before touching the raw vendor stream — full order and what each layer means: [troubleshooting.md](troubleshooting.md). `parley logs <task>` is the last resort; it burns a lot of context on long tasks.
 
 After triage, if the failure is fixable with a clearer brief, use the fix loop above (`parley fix` / `parley fix --fresh`) rather than starting an unrelated new delegate when you want a linked attempt chain.

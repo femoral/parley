@@ -287,6 +287,10 @@ describe("parley metrics / status surfacing (#164)", () => {
     const json = await runCli(["status", id, "--json"], home);
     expect(json.code).toBe(0);
     const row = JSON.parse(json.stdout) as {
+      eval_answers: RubricAnswers;
+      eval_rubric: string;
+      eval_rubric_version: number;
+      eval_feedback: string;
       eval_score: number;
       session: { session_id: string | null };
       eval_detail: {
@@ -299,6 +303,10 @@ describe("parley metrics / status surfacing (#164)", () => {
       attempts: { id: string; attempt: number }[];
     };
     expect(row.eval_score).toBe(10);
+    expect(row.eval_answers).toEqual(codingAnswersForScore(10));
+    expect(row.eval_rubric).toBe("coding");
+    expect(row.eval_rubric_version).toBe(1);
+    expect(row.eval_feedback).toBe("ok");
     expect(row.eval_detail.score).toBe(10);
     expect(row.eval_detail.baseline).toBe(5);
     expect(row.eval_detail.delta).toBe(5);

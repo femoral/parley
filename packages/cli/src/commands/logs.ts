@@ -150,6 +150,9 @@ export async function runLogs(ctx: CliContext, args: string[]): Promise<number> 
   });
   const ref = positionals[0];
   if (ref === undefined) throw new UsageError("usage: parley logs <task> [--follow] [--json]");
+  if (positionals.length > 1) {
+    throw new UsageError(`logs: unexpected argument: ${positionals[1]}`);
+  }
 
   const discovery = await ensureDaemon(ctx.paths, ctx.env);
   let detail: TaskDetailResponse;

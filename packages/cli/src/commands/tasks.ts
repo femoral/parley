@@ -12,11 +12,11 @@ import {
   filtersToSearchParams,
   formatErrorCategoryLabel,
   formatGitAuthCode,
-  parseErrorCategory,
 } from "@useparley/core";
 import { parseArgs } from "../args.js";
 import { type CliContext, printJson } from "../context.js";
 import { daemonGet, ensureDaemon } from "../client.js";
+import { UsageError } from "../errors.js";
 import { filtersFromFlags, METRICS_FILTER_FLAGS } from "./metrics.js";
 
 /** Compact `<n>k` rendering of a raw token count, e.g. 1234 -> "1.2k". */
@@ -269,7 +269,7 @@ function renderDetailSections(
   }
 }
 
-/** CLI-only adornments on an already-decoded list envelope for `--json`. */
+/** CLI-only adornments on an already-decoded task envelope for `--json`. */
 function presentEnvelope(task: TaskEnvelope): Record<string, unknown> {
   const cached = task.cached_input_tokens === undefined ? null : task.cached_input_tokens;
   return {
@@ -284,13 +284,13 @@ function presentEnvelope(task: TaskEnvelope): Record<string, unknown> {
 }
 
 /**
- * Decode storage-shaped detail `row` fields for status `--json` scripts that
- * still read inspector columns (prompt, launch_command, eval_*, sandbox).
- * List path never uses this — it ships envelopes only (#208).
+ * Retain inspector-only columns for existing status scripts. The deprecated
+ * row supplies these extras only; every envelope field comes from `task`.
  */
-function presentStorageRow(row: TaskRow): Record<string, unknown> {
-  const cached =
-    row.cached_input_tokens === undefined ? null : row.cached_input_tokens;
+function presentInspectorFields(
+  row: TaskRow,
+  envelope: Record<string, unknown>,
+): Record<string, unknown> {
   const parseJson = (value: string | null | undefined): unknown => {
     if (value === null || value === undefined) return null;
     try {
@@ -299,39 +299,27 @@ function presentStorageRow(row: TaskRow): Record<string, unknown> {
       return null;
     }
   };
-  return {
+  const decoded = {
     ...row,
-    usage: parseJson(row.usage),
-    report: parseJson(row.report),
     launch_command: parseJson(row.launch_command),
     eval_answers: parseJson(row.eval_answers ?? null),
-    // Decode structured fail category for --json scripts (#317).
-    error_category: parseErrorCategory(
-      typeof row.error_category === "string" ? row.error_category : null,
-    ),
     network: row.network === 1,
-    resumed: row.resumed === 1,
-    attempt: row.attempt ?? 1,
-    parent_task_id: row.parent_task_id ?? null,
-    cached_input_tokens: cached,
-    cache_hit: cacheHit(cached),
-    queue_position: row.queue_position ?? null,
-    blocking_cap: row.blocking_cap ?? null,
   };
+  return Object.fromEntries(
+    Object.entries(decoded).filter(([key]) => key !== "id" && !Object.hasOwn(envelope, key)),
+  );
 }
 
 /**
- * Present single-task status `--json`: storage row (decoded) plus Session /
- * Eval / Attempts sections (#164) so scripts see the same data as human
- * output. Detail still carries a storage `row` during the #208 migration.
+ * Single-task JSON shares the list envelope presentation, with decoded
+ * inspector extras, detail sections, and a deprecated `id` alias (#406).
  */
 function presentDetail(detail: TaskDetailResponse): Record<string, unknown> {
-  const base =
-    detail.row !== undefined
-      ? presentStorageRow(detail.row)
-      : presentEnvelope(detail.task);
+  const base = presentEnvelope(detail.task);
   return {
     ...base,
+    ...(detail.row !== undefined ? presentInspectorFields(detail.row, base) : {}),
+    id: detail.task.task_id,
     session: detail.session,
     eval_detail: detail.eval_detail,
     attempts: detail.attempts,
@@ -397,6 +385,9 @@ export async function runStatus(ctx: CliContext, args: string[]): Promise<number
     ...METRICS_FILTER_FLAGS,
   });
   const ref = positionals[0];
+  if (positionals.length > 1) {
+    throw new UsageError(`status: unexpected argument: ${positionals[1]}`);
+  }
   const json = flags["--json"] === true;
   const all = flags["--all"] === true;
   const sessionFlag = typeof flags["--session"] === "string" ? flags["--session"] : undefined;
@@ -416,12 +407,7 @@ export async function runStatus(ctx: CliContext, args: string[]): Promise<number
     );
     const match = tasks.find((t) => t.task_id === ref || t.name === ref);
     if (!match) {
-      if (json) {
-        printJson(ctx, null);
-      } else {
-        ctx.stdout("No tasks.\n");
-      }
-      return 0;
+      throw new UsageError(`status: no such task: ${ref}`);
     }
     const detail = await daemonGet<TaskDetailResponse>(
       discovery,

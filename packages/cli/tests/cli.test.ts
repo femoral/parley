@@ -153,6 +153,15 @@ describe("auto-spawn", () => {
 });
 
 describe("status / list", () => {
+  it.each(["status", "list"])("%s errors on an unknown task in text and JSON modes", async (command) => {
+    for (const flags of [[], ["--json"]]) {
+      const result = await runCli([command, "nosuch", ...flags], home);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain("no such task: nosuch");
+      expect(result.stdout).toBe("");
+    }
+  });
+
   it("status exits 0 with an empty listing", async () => {
     const result = await runCli(["status"], home);
     expect(result.code).toBe(0);
@@ -184,6 +193,21 @@ describe("status / list", () => {
 });
 
 describe("usage errors", () => {
+  it.each([
+    ["status", []],
+    ["status", ["--json"]],
+    ["list", []],
+    ["list", ["--json"]],
+    ["logs", []],
+    ["logs", ["--json"]],
+  ] as const)("%s rejects extra task refs (%j) before starting the daemon", async (command, flags) => {
+    const result = await runCli([command, "t1", "t2", "t3", ...flags], home);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(`${command === "list" ? "status" : command}: unexpected argument: t2`);
+    expect(result.stdout).toBe("");
+    expect(readDiscovery(home)).toBeNull();
+  });
+
   it("unknown command exits 2", async () => {
     const result = await runCli(["frobnicate"], home);
     expect(result.code).toBe(2);

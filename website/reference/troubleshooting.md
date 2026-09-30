@@ -44,7 +44,10 @@ This is almost always enough.
 
 ### 2. `diag.log`
 
-The task's logs directory (returned alongside `error`) contains `diag.log`:
+Read `logs_dir` from `parley status <task> --json` (HTTP detail:
+`task.logs_dir`). It comes from the task envelope alongside `task_id`,
+`posture`, and `error`; `id` is a deprecated alias for `task_id`. The
+directory contains `diag.log`:
 every tagged diagnostic for the task, one per line, timestamped. Sandbox
 posture gaps land here too (a requested posture the vendor only
 approximates). Across many failed tasks:

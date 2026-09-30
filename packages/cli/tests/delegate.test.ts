@@ -457,16 +457,27 @@ describe("status", () => {
     const byId = JSON.parse((await runCli(["status", "t1", "--json"], home)).stdout);
     const byName = JSON.parse((await runCli(["status", "fix-auth", "--json"], home)).stdout);
     expect(byId).toEqual(byName);
+    expect(byId.task_id).toBe("t1");
     expect(byId.id).toBe("t1");
     expect(byId.state).toBe("completed");
+    expect(byId.logs_dir).toBe(path.join(home, "tasks", "t1"));
+    expect(byId.posture).toEqual({ sandbox: "workspace", network: true });
+    expect(byId.prompt).toBe("x");
+    expect(byId.launch_command).toEqual([
+      expect.objectContaining({ argv: expect.any(Array), env_names: expect.any(Array) }),
+    ]);
+    expect(byId.eval_score).toBeNull();
+    expect(byId.eval_answers).toBeNull();
+    expect(byId.network).toBe(true);
     // Single-task status --json includes Session/Eval/Attempts detail (#164).
     expect(byId.session).toBeDefined();
+    expect(byId.eval_detail).toBeNull();
     expect(byId.attempts).toEqual([
       expect.objectContaining({ id: "t1", attempt: 1 }),
     ]);
 
     // List ships envelopes (#208): task_id + decoded presentation fields, no detail sections.
-    const listing = JSON.parse((await runCli(["status", "--json"], home)).stdout) as Array<
+    const listing = JSON.parse((await runCli(["status", "--json", "--all"], home)).stdout) as Array<
       Record<string, unknown>
     >;
     expect(listing).toHaveLength(1);
@@ -476,6 +487,10 @@ describe("status", () => {
     expect(listing[0]!).not.toHaveProperty("session");
     expect(listing[0]!).not.toHaveProperty("attempts");
     expect(listing[0]!).not.toHaveProperty("id");
+    for (const [key, value] of Object.entries(listing[0]!)) {
+      expect(byId, `detail must include envelope field ${key}`).toHaveProperty(key);
+      expect(byId[key], `detail/list value for ${key}`).toEqual(value);
+    }
   });
 
   it("shows compact token counts in USAGE for a task that reports usage", async () => {

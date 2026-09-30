@@ -9,8 +9,9 @@ in this order — cheapest and least context-hungry first.
 
 ## 1. The task's `error` field
 
-`parley status --json` (or `GET /tasks/:id`, or a `watch` exit-5 envelope) already
-carries the failure detail as a single string:
+`parley status <task> --json` returns a task envelope with the failure detail
+in `error`. HTTP `GET /tasks/:id` carries it in `task.error`; a `watch` exit-5
+event carries it in its task envelope too:
 
 ```
 vendor child exited (code 0) without submitting a report [PARLEY-DIAG mcp_tool_call server=parley tool=submit_report failed: user cancelled MCP tool call]
@@ -29,7 +30,10 @@ doesn't explain it.
 
 ## 2. `diag.log`
 
-`logs_dir` (returned alongside `error`) contains a `diag.log` — every
+Read `logs_dir` from `parley status <task> --json` (HTTP detail:
+`task.logs_dir`). It is an envelope field returned alongside `task_id`,
+`posture`, and `error`; `id` is a deprecated alias for `task_id`. The
+directory contains a `diag.log` — every
 `PARLEY-DIAG`-tagged event for the task, one per line, timestamped. It's a
 distilled trail: `grep PARLEY-DIAG` doesn't even apply, the whole file already
 is that grep. Read it directly, or across many failed tasks:

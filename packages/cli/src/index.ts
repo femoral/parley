@@ -103,12 +103,16 @@ Usage:
                             the session inbox. --follow streams every transition
                             as JSONL (no ack). Exit: 0 all-done · 3
                             awaiting_answer · 4 stalled · 5 failed · 6 completed.
-  parley [list]                 Show the task table (alias for bare status)
+  parley [list]                 Show the task table (list aliases status)
   parley status [task] [--json] [--session <id>|latest] [--all]
                             Show tasks, or one (id or name). Bare status
                             narrows to your orchestrator session (--session,
                             else PARLEY_SESSION_ID, else the newest session);
-                            --all shows every task.
+                            --all shows every task. status/list accept at most
+                            one task ref; extras or unknown refs exit 2.
+                            Single-task JSON: task_id, logs_dir, posture,
+                            session, eval_detail, attempts, inspector fields;
+                            id is a deprecated alias for task_id.
   parley metrics [--session <id>|latest|all] [--group-by vendor|model|profile|size|difficulty|type]
               [--json]      Aggregate task metrics (counts, evals, tokens,
                             duration) by group. Defaults: session=all,
@@ -116,7 +120,8 @@ Usage:
   parley logs <task> [--follow] [--json]
                             Print the captured vendor stream, coalescing
                             token-streamed chunks into readable lines
-                            (--json: raw per-event JSONL, untouched)
+                            (--json: raw per-event JSONL, untouched).
+                            Accepts exactly one task ref; extras exit 2.
   parley clean <task> [--force] Remove a finished task's worktree (keeps branch);
                             refuses live-shared or dirty trees unless --force
                             (dirty includes gitignored files the child wrote)
