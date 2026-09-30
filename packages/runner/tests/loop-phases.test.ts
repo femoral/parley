@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { SpawnPlan, VendorAdapter } from "@useparley/core";
+import { createOpencodeAdapter } from "@useparley/daemon/adapters/opencode.js";
 import { RunnerLoop } from "../src/loop.js";
 import type { RunnerConfig } from "../src/config.js";
 import { prepareClaimRepo } from "../src/mirror.js";
@@ -555,5 +556,221 @@ describe("RunnerLoop failure branches (fake transport)", () => {
     expect(
       failCalls(transport).some((e) => /runner shutting down before execute/.test(e)),
     ).toBe(true);
+  });
+});
+
+
+describe("opencode host-local database (#411)", () => {
+  it("keeps recently modified chains missing from another runner's snapshot", async () => {
+    const home = tmp("parley-opencode-runner-grace-");
+    const dir = path.join(home, "vendors", "opencode", "runners", "gpu", "test-daemon", "chains", "t1");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "opencode.db"), "fake");
+    const transport = createFakeLeaseTransport();
+    const register = transport.register.bind(transport);
+    transport.register = async (req) => ({ ...await register(req), retained_attempt_roots: [] });
+    const loop = new RunnerLoop({ config: baseConfig(), env: { PARLEY_HOME: home }, transport,
+      adapters: new Map(), fingerprint: () => emptyCaps, log: () => {} });
+    await loop.register();
+    expect(fs.existsSync(dir)).toBe(true);
+  });
+
+  it.each([false, true])("discards a delayed registration snapshot spanning a complete lease execution (URL fallback: %s)", async (fallback) => {
+    const home = tmp("parley-opencode-runner-generation-");
+    let release!: () => void;
+    let pendingRegistration!: Promise<void>;
+    let calls = 0;
+    let database!: string;
+    const transport = createFakeLeaseTransport({ leases: [
+      () => { pendingRegistration = loop.register(); return sampleLease({ task_id: "t1", vendor: "opencode" }); },
+      () => { loop.stop(); return null; },
+    ] });
+    const register = transport.register.bind(transport);
+    transport.register = async (req) => {
+      const response = await register(req);
+      if (++calls === 1 && fallback) delete response.opencode_namespace_id;
+      if (calls === 2) await new Promise<void>((resolve) => { release = resolve; });
+      return { ...response, retained_attempt_roots: [] };
+    };
+    const loop = new RunnerLoop({ config: baseConfig(), env: { PARLEY_HOME: home }, transport,
+      adapters: new Map([["opencode", createOpencodeAdapter({ PARLEY_HOME: home })]]),
+      fingerprint: () => emptyCaps, log: () => {}, host: { ...noopHost(),
+        async spawnAndStream(_id, plan) {
+          database = plan.env.OPENCODE_DB!;
+          fs.writeFileSync(plan.env.OPENCODE_DB!, "fake");
+          // Older than the grace window, so this test isolates the generation guard.
+          fs.utimesSync(path.dirname(plan.env.OPENCODE_DB!), new Date(0), new Date(0));
+          return 0;
+        },
+      },
+    });
+    await loop.run();
+    release();
+    await pendingRegistration;
+    expect(fs.existsSync(database)).toBe(true);
+  });
+
+  it("resolves the lease chain on the runner host and protects it from lease env overrides", async () => {
+    const home = tmp("parley-opencode-runner-home-");
+    const transport = createFakeLeaseTransport({ leases: [sampleLease({
+      task_id: "t2", vendor: "opencode", attempt_root_id: "t1",
+      env: { OPENCODE_DB: "daemon-path.db" },
+    })] });
+    const loop = new RunnerLoop({
+      config: baseConfig(), env: { PARLEY_HOME: home }, transport,
+      adapters: new Map([["opencode", createOpencodeAdapter({ PARLEY_HOME: home })]]),
+      fingerprint: () => emptyCaps, log: () => {},
+      host: {
+        ...noopHost(),
+        async spawnAndStream(_id, plan) {
+          loop.stop();
+          expect(plan.env.OPENCODE_DB).toBe(path.join(home, "vendors", "opencode", "runners", "gpu", "test-daemon", "chains", "t1", "opencode.db"));
+          expect(fs.existsSync(path.dirname(plan.env.OPENCODE_DB!))).toBe(true);
+          return 0;
+        },
+      },
+    });
+    await loop.run();
+    expect(failCalls(transport)).toEqual(["vendor child exited (code 0) without submitting a report"]);
+  });
+
+  it("scopes older daemons by URL when registration omits the namespace id", async () => {
+    const home = tmp("parley-opencode-old-daemon-");
+    const databases: string[] = [];
+    for (const daemonUrl of ["http://daemon-a.example:9", "http://daemon-b.example:9", "http://daemon-a.example:9/"]) {
+      const transport = createFakeLeaseTransport({ leases: [sampleLease({ task_id: "t1", vendor: "opencode" })] });
+      const register = transport.register.bind(transport);
+      transport.register = async (req) => {
+        const response = await register(req);
+        delete response.opencode_namespace_id;
+        return response;
+      };
+      const loop = new RunnerLoop({ config: baseConfig({ daemonUrl }), env: { PARLEY_HOME: home }, transport,
+        adapters: new Map([["opencode", createOpencodeAdapter({ PARLEY_HOME: home })]]),
+        fingerprint: () => emptyCaps, log: () => {}, host: { ...noopHost(),
+          async spawnAndStream(_id, plan) { databases.push(plan.env.OPENCODE_DB!); loop.stop(); return 0; },
+        },
+      });
+      await loop.run();
+    }
+    expect(databases[0]).not.toBe(databases[1]);
+    expect(databases[0]).toBe(databases[2]);
+    for (const database of databases) {
+      expect(path.relative(home, database)).toMatch(/^vendors\/opencode\/runners\/gpu\/[a-f0-9]{64}\/chains\/t1\/opencode.db$/);
+    }
+  });
+
+  it.each(["legacy", "failed"])("retains then purges URL-hash chains after persistent-id registration (initial register: %s)", async (initial) => {
+    const home = tmp("parley-opencode-runner-upgrade-");
+    let database!: string;
+    let upgraded = false;
+    let retained = ["t1"];
+    const transport = createFakeLeaseTransport({ leases: [
+      sampleLease({ task_id: "t1", vendor: "opencode" }),
+      () => { loop.stop(); return null; },
+    ] });
+    const register = transport.register.bind(transport);
+    transport.register = async (request) => {
+      if (!upgraded && initial === "failed") throw new Error("initial registration unavailable");
+      const response = await register(request);
+      if (!upgraded) delete response.opencode_namespace_id;
+      return { ...response, retained_attempt_roots: retained };
+    };
+    const loop = new RunnerLoop({ config: baseConfig(), env: { PARLEY_HOME: home }, transport,
+      adapters: new Map([["opencode", createOpencodeAdapter({ PARLEY_HOME: home })]]),
+      fingerprint: () => emptyCaps, log: () => {}, host: { ...noopHost(),
+        async spawnAndStream(_id, plan) {
+          database = plan.env.OPENCODE_DB!;
+          fs.writeFileSync(database, "session marker");
+          return 0;
+        },
+      },
+    });
+    await loop.run();
+    expect(path.relative(home, database)).toMatch(/^vendors\/opencode\/runners\/gpu\/[a-f0-9]{64}\/chains\/t1\/opencode.db$/);
+    const directory = path.dirname(database);
+    fs.utimesSync(directory, new Date(0), new Date(0));
+    upgraded = true;
+    await loop.register();
+    expect(fs.readFileSync(database, "utf8")).toBe("session marker");
+    retained = [];
+    // The same grace window protects recent fallback directories after upgrade.
+    fs.utimesSync(directory, new Date(), new Date());
+    await loop.register();
+    expect(fs.existsSync(database)).toBe(true);
+    fs.utimesSync(directory, new Date(0), new Date(0));
+    await loop.register();
+    expect(fs.existsSync(directory)).toBe(false);
+  });
+
+  it("reports chain provenance with the fake opencode session stream", async () => {
+    const home = tmp("parley-opencode-runner-provenance-");
+    const bin = path.join(home, "fake-opencode.mjs");
+    fs.writeFileSync(bin, `#!/usr/bin/env node
+console.log(JSON.stringify({type: "step_start", sessionID: "ses_remote", part: {type: "step-start"}}));
+`, { mode: 0o755 });
+    const transport = createFakeLeaseTransport({ leases: [
+      sampleLease({ task_id: "t1", vendor: "opencode" }),
+      () => { loop.stop(); return null; },
+    ] });
+    const loop = new RunnerLoop({ config: baseConfig(), env: { PARLEY_HOME: home }, transport,
+      adapters: new Map([["opencode", createOpencodeAdapter({ PARLEY_HOME: home, PARLEY_OPENCODE_BIN: bin })]]),
+      fingerprint: () => emptyCaps, log: () => {}, host: noopHost({ noSpawn: true }),
+    });
+    await loop.run();
+    const stream = transport.calls.filter((call) => call.verb === "events" && call.lines.some((line) => line.includes("ses_remote")));
+    expect(stream).toHaveLength(1);
+    expect(stream[0]).toMatchObject({ provenance: { opencode_chain_session: true } });
+  });
+
+  it("re-registration purges only orphaned databases and never sweeps during an in-flight task", async () => {
+    const home = tmp("parley-opencode-runner-gc-");
+    const chains = path.join(home, "vendors", "opencode", "runners", "gpu", "test-daemon", "chains");
+    const local = path.join(home, "vendors", "opencode", "chains", "t9");
+    const otherRunner = path.join(home, "vendors", "opencode", "runners", "other", "test-daemon", "chains", "t9");
+    const otherDaemon = path.join(home, "vendors", "opencode", "runners", "gpu", "other-daemon", "chains", "t9");
+    for (const dir of [local, otherRunner, otherDaemon]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "opencode.db"), "keep");
+      fs.utimesSync(dir, new Date(0), new Date(0));
+    }
+    for (const id of ["t1", "t9"]) {
+      fs.mkdirSync(path.join(chains, id), { recursive: true });
+      fs.writeFileSync(path.join(chains, id, "opencode.db"), "fake");
+      fs.utimesSync(path.join(chains, id), new Date(0), new Date(0));
+    }
+    const transport = createFakeLeaseTransport({ leases: [
+      sampleLease({ task_id: "t2", vendor: "opencode", attempt_root_id: "t1" }),
+      () => { loop.stop(); return null; },
+    ] });
+    const register = transport.register.bind(transport);
+    let retained = ["t1"];
+    transport.register = async (request) => ({ ...await register(request), retained_attempt_roots: retained });
+    const loop = new RunnerLoop({
+      config: baseConfig(), env: { PARLEY_HOME: home }, transport,
+      adapters: new Map([["opencode", createOpencodeAdapter({ PARLEY_HOME: home })]]),
+      fingerprint: () => emptyCaps, log: () => {},
+      host: {
+        ...noopHost(),
+        async spawnAndStream(_id, plan) {
+          fs.writeFileSync(plan.env.OPENCODE_DB!, "fake");
+          retained = [];
+          await loop.register();
+          expect(fs.existsSync(plan.env.OPENCODE_DB!)).toBe(true);
+          return 0;
+        },
+      },
+    });
+    await loop.register();
+    expect(fs.existsSync(path.join(chains, "t1"))).toBe(true);
+    expect(fs.existsSync(path.join(chains, "t9"))).toBe(false);
+    for (const dir of [local, otherRunner, otherDaemon]) {
+      expect(fs.readFileSync(path.join(dir, "opencode.db"), "utf8")).toBe("keep");
+    }
+    await loop.run();
+    expect(failCalls(transport)).toEqual(["vendor child exited (code 0) without submitting a report"]);
+    fs.utimesSync(path.join(chains, "t1"), new Date(0), new Date(0));
+    await loop.register();
+    expect(fs.existsSync(path.join(chains, "t1"))).toBe(false);
   });
 });

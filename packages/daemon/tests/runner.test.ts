@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -6,6 +6,7 @@ import path from "node:path";
 import { homePaths, readConfig } from "@useparley/core";
 import {
   getRunner,
+  opencodeChainSession,
   openDatabase,
   setRunnerLastSeen,
   touchRunnerLastSeen,
@@ -209,7 +210,9 @@ describe("runner registration", () => {
       name: string;
       registered_at: string;
       last_seen: string;
+      retained_attempt_roots: string[];
     };
+    expect(body.retained_attempt_roots).toEqual([]);
     expect(body.ok).toBe(true);
     expect(body.name).toBe("gpu");
     expect(body.registered_at).toMatch(/^\d{4}-/);
@@ -231,6 +234,21 @@ describe("runner registration", () => {
     expect(reg.status).toBe(400);
     expect(JSON.stringify(reg.body)).toMatch(/incompatible runner protocol version/);
     expect(JSON.stringify(reg.body)).toMatch(/protocol_version_mismatch/);
+  });
+
+  it("registration database namespace survives restart and distinguishes daemon databases", async () => {
+    const home = makeHome();
+    const { base } = await boot(home);
+    const first = await registerRunner(base);
+    const namespace = (first.body as { opencode_namespace_id?: string }).opencode_namespace_id;
+    expect(namespace).toMatch(/^[0-9a-f-]{36}$/);
+    await server!.close(); server = null;
+    const restarted = await boot(home);
+    expect((await registerRunner(restarted.base)).body).toMatchObject({ opencode_namespace_id: namespace });
+    await server!.close(); server = null;
+    const other = await boot(makeHome());
+    const second = (await registerRunner(other.base)).body as { opencode_namespace_id: string };
+    expect(second.opencode_namespace_id).not.toBe(namespace);
   });
 
   it("rejects unknown runner name on register (401)", async () => {
@@ -456,6 +474,9 @@ describe("runner lease", () => {
     repos.push(repo);
     const { task_id } = await createRunnerTask(base, repo);
 
+    const registration = await registerRunner(base);
+    expect((registration.body as { retained_attempt_roots: string[] }).retained_attempt_roots).toContain(task_id);
+
     // Still pending until leased.
     const before = await json(base, "GET", `/tasks/${task_id}`);
     expect((before.body as { row: { state: string; runner: string } }).row.state).toBe(
@@ -477,6 +498,7 @@ describe("runner lease", () => {
       extra_args: string[];
       base_sha: string | null;
     };
+    expect(spec).toMatchObject({ attempt_root_id: task_id });
     expect(spec.task_id).toBe(task_id);
     expect(spec.vendor).toBe("fake");
     expect(spec.prompt).toBe("do the remote thing");
@@ -796,6 +818,24 @@ describe("runner heartbeat / events / branch / fail", () => {
     expect(ok.status).toBe(200);
   });
 
+  it("prepare diagnostics go only to diag.log without advancing vendor progress", async () => {
+    const home = makeHome();
+    const { base } = await boot(home);
+    await registerRunner(base);
+    const repo = makeGitRepo();
+    repos.push(repo);
+    const { task_id } = await createRunnerTask(base, repo);
+    await json(base, "POST", "/runner/lease", { runner: "gpu" }, auth);
+    const dir = path.join(home, "tasks", task_id);
+    const before = fs.readFileSync(path.join(dir, "runner-progress.json"), "utf8");
+    const line = "PARLEY-DIAG opencode database selected before spawn";
+    const result = await json(base, "POST", `/runner/tasks/${task_id}/events`, { lines: [line] }, auth);
+    expect(result.status).toBe(200);
+    expect(fs.readFileSync(path.join(dir, "diag.log"), "utf8")).toContain(line);
+    expect(fs.existsSync(path.join(dir, "vendor.jsonl"))).toBe(false);
+    expect(fs.readFileSync(path.join(dir, "runner-progress.json"), "utf8")).toBe(before);
+  });
+
   it("events rewrite only runner-progress.json, not the context sidecar (#319 F2)", async () => {
     const home = makeHome();
     const { base } = await boot(home);
@@ -995,6 +1035,30 @@ describe("runner heartbeat / events / branch / fail", () => {
     }
     const status = await json(base, "GET", `/tasks/${task_id}`);
     expect((status.body as { row: { state: string } }).row.state).toBe("running");
+  });
+
+  it.each([undefined, true, false])("HTTP events persist explicit opencode provenance %s", async (provenance) => {
+    const home = makeHome({ vendors: { opencode: { models: { "test-model": { efforts: [], default: true } } } } });
+    const { base } = await boot(home);
+    await registerRunner(base, { capabilities: { vendors: [{ id: "opencode", models: [{ id: "test-model", efforts: [], default_effort: null }] }] } });
+    const repo = makeGitRepo(); repos.push(repo); ensureOrigin(repo);
+    const created = await json(base, "POST", "/tasks", { prompt: "remote", vendor: "opencode",
+      cwd: repo, use_worktree: true, runner: "gpu", orchestrator_session_id: "orch" });
+    expect(created.status).toBe(201);
+    const { task_id } = created.body as { task_id: string };
+    await json(base, "POST", "/runner/lease", { runner: "gpu" }, auth);
+    const events = await json(base, "POST", `/runner/tasks/${task_id}/events`, {
+      lines: [JSON.stringify({ type: "step_start", sessionID: "ses_remote", part: { type: "step-start" } })],
+      ...(provenance === undefined ? {} : { opencode_chain_session: provenance }),
+    }, auth);
+    expect(events.status).toBe(200);
+    const db = openDatabase(homePaths(home));
+    try { expect(opencodeChainSession(db, task_id)).toBe(provenance === true); }
+    finally { db.close(); }
+    const invalid = await json(base, "POST", `/runner/tasks/${task_id}/events`, {
+      lines: [], opencode_chain_session: "true",
+    }, auth);
+    expect(invalid.status).toBe(400);
   });
 
   it("events append JSONL and extract usage/session", async () => {
@@ -1709,5 +1773,40 @@ describe("capabilities_updated_at (#329)", () => {
     };
     expect(Date.parse(body.capabilities_updated_at)).toBeGreaterThan(Date.parse(adPast));
     expect(body.advertisement_age_ms).toBeLessThan(30_000);
+  });
+});
+
+
+describe("scheduled retention failure diagnostics (#411)", () => {
+  it("logs the chain identity for database removal failures", async () => {
+    const home = makeHome();
+    const dir = path.join(home, "vendors", "opencode", "chains", "t9");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "opencode.db"), "fake");
+    const rm = fs.rmSync;
+    const spy = vi.spyOn(fs, "rmSync").mockImplementation((file, options) => {
+      if (file === dir) throw new Error("chain removal denied");
+      return rm(file, options);
+    });
+    vi.stubEnv("PARLEY_GC_INTERVAL_MS", "60000");
+    try {
+      await boot(home);
+      const diag = path.join(home, "diag.log");
+      await vi.waitFor(() => expect(fs.readFileSync(diag, "utf8")).toContain(
+        "gc: opencode chain t9 failed: opencode database: chain removal denied"));
+      expect(fs.readFileSync(diag, "utf8")).not.toContain("gc: ? failed");
+    } finally { spy.mockRestore(); vi.unstubAllEnvs(); }
+  });
+
+  it("logs a distinct sweep identity for non-directory chain storage", async () => {
+    const home = makeHome();
+    fs.mkdirSync(path.join(home, "vendors", "opencode"), { recursive: true });
+    fs.writeFileSync(path.join(home, "vendors", "opencode", "chains"), "not a directory");
+    vi.stubEnv("PARLEY_GC_INTERVAL_MS", "60000");
+    try {
+      await boot(home);
+      await vi.waitFor(() => expect(fs.readFileSync(path.join(home, "diag.log"), "utf8")).toContain(
+        "gc: opencode database sweep failed: opencode database:"));
+    } finally { vi.unstubAllEnvs(); }
   });
 });

@@ -109,6 +109,14 @@ export interface Posture {
 /** What the daemon knows about a task when asking an adapter to spawn it. */
 export interface TaskSpec {
   id: string;
+  /** Stable first-task identity for the fix attempt chain, including fresh fixes. */
+  attemptRootId?: string;
+  /** Persisted provenance of the session being resumed; absent means legacy. */
+  opencodeChainSession?: boolean;
+  /** Parley home on the host that spawns the vendor; never a remote host path. */
+  parleyHome?: string;
+  /** Remote database namespace; runner identity is scoped to its leasing daemon. */
+  opencodeRunner?: { name: string; daemonId: string };
   name: string | null;
   prompt: string;
   vendor: string;

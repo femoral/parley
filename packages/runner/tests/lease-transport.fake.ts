@@ -1,5 +1,6 @@
 import type {
   HeartbeatBody,
+  RunnerSessionProvenance,
   LeaseTransport,
   RegisterRequest,
   RegisterResponse,
@@ -12,7 +13,7 @@ export type TransportCall =
   | { verb: "register"; request: RegisterRequest }
   | { verb: "lease"; runner: string }
   | { verb: "heartbeat"; taskId: string; body?: HeartbeatBody }
-  | { verb: "events"; taskId: string; lines: string[] }
+  | { verb: "events"; taskId: string; lines: string[]; provenance?: RunnerSessionProvenance }
   | { verb: "branch"; taskId: string; branch: string }
   | {
       verb: "fail";
@@ -62,6 +63,7 @@ export function createFakeLeaseTransport(
         name: request.runner,
         registered_at: now,
         last_seen: now,
+        opencode_namespace_id: "test-daemon",
       };
     },
     async lease(runnerName: string) {
@@ -80,8 +82,8 @@ export function createFakeLeaseTransport(
       calls.push({ verb: "heartbeat", taskId, body });
       if (failVerbs.has("heartbeat")) throw new Error("fake heartbeat failed");
     },
-    async events(taskId: string, lines: string[]) {
-      calls.push({ verb: "events", taskId, lines });
+    async events(taskId: string, lines: string[], provenance?: RunnerSessionProvenance) {
+      calls.push({ verb: "events", taskId, lines, ...(provenance === undefined ? {} : { provenance }) });
       if (failVerbs.has("events")) throw new Error("fake events failed");
     },
     async branch(taskId: string, branch: string) {

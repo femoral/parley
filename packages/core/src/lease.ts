@@ -71,6 +71,8 @@ export interface LeaseContextFile {
  */
 export interface RunnerLeaseSpec {
   task_id: string;
+  /** Stable attempt-chain root; host resolves vendor data paths locally. */
+  attempt_root_id?: string;
   name: string | null;
   /** Orchestrator brief (not the full vendor child prompt). */
   prompt: string;
@@ -155,6 +157,10 @@ export interface RegisterResponse {
   name: string;
   registered_at: string;
   last_seen: string;
+  /** Authoritative retained chains for host-side opencode database gc. Omitted by older daemons. */
+  retained_attempt_roots?: string[];
+  /** Persistent identity of this daemon database, independent of URL/restarts. */
+  opencode_namespace_id?: string;
 }
 
 /** Derived runner presence (ADR-0029). */
@@ -302,8 +308,14 @@ export interface HeartbeatBody {
   phase?: RunnerWirePhase;
 }
 
+/** Database provenance reported alongside the vendor session stream. */
+export interface RunnerSessionProvenance {
+  /** True only when the runner selected a chain DB for the vendor session. */
+  opencode_chain_session?: boolean;
+}
+
 /** POST /runner/tasks/:id/events body. */
-export interface EventsBody {
+export interface EventsBody extends RunnerSessionProvenance {
   lines: string[];
 }
 
@@ -486,7 +498,7 @@ export interface LeaseTransport {
   lease(runnerName: string): Promise<RunnerLeaseSpec | null>;
   /** Refresh the lease timer; optional body may advance phase (#319). */
   heartbeat(taskId: string, body?: HeartbeatBody): Promise<void>;
-  events(taskId: string, lines: string[]): Promise<void>;
+  events(taskId: string, lines: string[], provenance?: RunnerSessionProvenance): Promise<void>;
   branch(taskId: string, branch: string): Promise<void>;
   /**
    * Fail a leased task. Optional `category` carries structured git-auth detail
@@ -591,14 +603,14 @@ export function createLeaseHttpTransport(opts: LeaseHttpOptions): LeaseTransport
       await checkOk(res, "heartbeat");
     },
 
-    async events(taskId: string, lines: string[]): Promise<void> {
+    async events(taskId: string, lines: string[], provenance?: RunnerSessionProvenance): Promise<void> {
       if (lines.length === 0) return;
       const res = await doFetch(
         `${base}/runner/tasks/${encodeURIComponent(taskId)}/events`,
         {
           method: "POST",
           headers: headers(),
-          body: JSON.stringify({ lines } satisfies EventsBody),
+          body: JSON.stringify({ ...provenance, lines } satisfies EventsBody),
         },
       );
       await checkOk(res, "events");

@@ -1,3 +1,4 @@
+import { gcFailureLabel, type GcFailure } from "@useparley/core";
 import { parseArgs } from "../args.js";
 import { daemonPost, ensureDaemon } from "../client.js";
 import { type CliContext, printJson } from "../context.js";
@@ -29,19 +30,14 @@ interface GcResult {
   tasks: GcTaskEntry[];
   /** Present from #244; older daemons may omit — treat as []. */
   runs?: GcRunEntry[];
-  failed: { task_id?: string; run_id?: string; error: string }[];
+  opencode_databases?: { chain_root_id: string; directory: string; bytes: number }[];
+  failed: GcFailure[];
 }
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
-}
-
-function failedLabel(f: { task_id?: string; run_id?: string }): string {
-  if (f.task_id !== undefined && f.task_id !== "") return f.task_id;
-  if (f.run_id !== undefined && f.run_id !== "") return f.run_id;
-  return "?";
 }
 
 /**
@@ -66,11 +62,12 @@ export async function runGc(ctx: CliContext, args: string[]): Promise<number> {
   const discovery = await ensureDaemon(ctx.paths, ctx.env);
   const result = await daemonPost<GcResult>(discovery, "/gc", { dry_run: dryRun });
   const runs = result.runs ?? [];
+  const databases = result.opencode_databases ?? [];
 
   if (json) {
     printJson(ctx, result);
   } else if (dryRun) {
-    if (result.removed === 0 && runs.length === 0) {
+    if (result.removed === 0 && runs.length === 0 && databases.length === 0) {
       // Keep the #153 phrasing when nothing is pending (tests + muscle memory).
       ctx.stdout("No expired tasks.\n");
     } else {
@@ -84,6 +81,11 @@ export async function runGc(ctx: CliContext, args: string[]): Promise<number> {
             `  ${t.task_id}  ${t.state}  ${t.completed_at ?? "?"}  ~${formatBytes(t.bytes)}\n`,
           );
         }
+      }
+      if (databases.length > 0) {
+        const bytes = databases.reduce((sum, entry) => sum + entry.bytes, 0);
+        ctx.stdout(`Would remove ${databases.length} opencode chain database(s), freeing ~${formatBytes(bytes)}:\n`);
+        for (const entry of databases) ctx.stdout(`  ${entry.chain_root_id}  ${entry.directory}  ~${formatBytes(entry.bytes)}\n`);
       }
       if (runs.length > 0) {
         const runBytes = runs.reduce((s, r) => s + r.bytes, 0);
@@ -110,25 +112,27 @@ export async function runGc(ctx: CliContext, args: string[]): Promise<number> {
   } else if (
     result.removed === 0 &&
     runs.length === 0 &&
+    databases.length === 0 &&
     result.failed.length === 0
   ) {
     ctx.stdout("No expired tasks.\n");
   } else {
     // Task-only success keeps the #153 "Removed N task(s)" shape.
-    if (result.removed > 0 && runs.length === 0) {
+    if (result.removed > 0 && runs.length === 0 && databases.length === 0) {
       ctx.stdout(
         `Removed ${result.removed} task(s), freed ~${formatBytes(result.freed_bytes)}.\n`,
       );
-    } else if (result.removed > 0 || runs.length > 0) {
+    } else if (result.removed > 0 || runs.length > 0 || databases.length > 0) {
       const parts: string[] = [];
       if (result.removed > 0) parts.push(`${result.removed} task(s)`);
+      if (databases.length > 0) parts.push(`${databases.length} opencode chain database(s)`);
       if (runs.length > 0) parts.push(`${runs.length} run(s)`);
       ctx.stdout(
         `Purged ${parts.join(" and ")}, freed ~${formatBytes(result.freed_bytes)}.\n`,
       );
     }
     for (const f of result.failed) {
-      ctx.stderr(`gc: ${failedLabel(f)} failed: ${f.error}\n`);
+      ctx.stderr(`gc: ${gcFailureLabel(f)} failed: ${f.error}\n`);
     }
   }
 

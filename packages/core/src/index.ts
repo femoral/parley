@@ -19,6 +19,7 @@ export * from "./contract.js";
 export * from "./lease.js";
 export * from "./repo-key.js";
 export * from "./home.js";
+export * from "./gc.js";
 export * from "./models.js";
 export * from "./vendor-home.js";
 export * from "./project-lint.js";

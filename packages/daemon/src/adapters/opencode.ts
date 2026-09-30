@@ -10,6 +10,7 @@ import type {
   VendorModels,
 } from "./types.js";
 import { VENDOR_DIAG_PREFIX, withPostureDiagnostics } from "./types.js";
+import { opencodeDatabasePlan } from "../opencode-db.js";
 import { runProbe } from "./probe.js";
 
 /** OpenCode: permission-layer only; no OS sandbox; network partial (#279). */
@@ -32,6 +33,9 @@ const OPENCODE_ENFORCEMENT: AdapterEnforcement = {
  * - MCP hub + permission posture ride `OPENCODE_CONFIG_CONTENT` (research §3, highest
  *   non-MDM precedence) so we never mutate the user's global
  *   `~/.config/opencode/opencode.json`.
+ * - Each attempt chain gets `OPENCODE_DB` under the spawning host's parley home
+ *   (verified on 1.18.32). Resume follows persisted session provenance; legacy sessions
+ *   retain the configured/inherited DB or shared default. Auth and the rest of the data directory stay shared.
  * - Approvals disabled with `--dangerously-skip-permissions` plus config
  *   `"permission"` (research §5). Flag drift: 1.18.2 docs/help also list
  *   `--auto` as the current-line name; ≤1.16.x only expose
@@ -362,9 +366,11 @@ export function createOpencodeAdapter(env: NodeJS.ProcessEnv = process.env): Ven
     prepare(task, hub): Promise<SpawnPlan> {
       // Fresh headless one-shot (research §2/§9):
       //   opencode run --format json --dangerously-skip-permissions --dir <cwd> …
+      const database = opencodeDatabasePlan(task, env, false);
       return Promise.resolve({
         argv: [bin, "run", ...commonArgs(task), "--", task.prompt],
-        env: baseEnv(task, hub, env),
+        env: { ...baseEnv(task, hub, env), ...database.env },
+        diagnostics: database.diagnostics,
         files: [],
         cwd: task.cwd,
       });
@@ -382,6 +388,7 @@ export function createOpencodeAdapter(env: NodeJS.ProcessEnv = process.env): Ven
           new Error(`opencode resume for task ${task.id} has no session id`),
         );
       }
+      const database = opencodeDatabasePlan(task, env, true);
       return Promise.resolve({
         argv: [
           bin,
@@ -392,7 +399,8 @@ export function createOpencodeAdapter(env: NodeJS.ProcessEnv = process.env): Ven
           "--",
           task.prompt,
         ],
-        env: baseEnv(task, hub, env),
+        env: { ...baseEnv(task, hub, env), ...database.env },
+        diagnostics: database.diagnostics,
         files: [],
         cwd: task.cwd,
       });

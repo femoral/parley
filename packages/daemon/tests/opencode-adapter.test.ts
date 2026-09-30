@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { createOpencodeAdapter, parseOpencodeModels } from "../src/adapters/opencode.js";
 import type { HubInfo, SandboxMode, TaskSpec } from "../src/adapters/types.js";
@@ -11,6 +12,12 @@ import type { HubInfo, SandboxMode, TaskSpec } from "../src/adapters/types.js";
  * sandbox-posture matrix and JSONL normalization against OpenCode CLI **1.18.2**
  * (docs/research/opencode-cli-automation.md).
  */
+
+let home: string;
+beforeEach(() => {
+  home = fs.mkdtempSync(path.join(os.tmpdir(), "parley-opencode-adapter-"));
+});
+afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
 
 const FIXTURES = fileURLToPath(new URL("./fixtures/opencode/", import.meta.url));
 
@@ -23,6 +30,8 @@ const HUB: HubInfo = {
 function spec(overrides: Partial<TaskSpec> = {}): TaskSpec {
   return {
     id: "t1",
+    attemptRootId: "t1",
+    parleyHome: home,
     name: null,
     prompt: "do the thing",
     vendor: "opencode",
@@ -615,5 +624,50 @@ describe("opencode parseOpencodeModels", () => {
     expect(() => parseOpencodeModels("Available models:\n(none)\n", undefined)).toThrow(
       /no model ids/,
     );
+  });
+});
+
+
+describe("opencode attempt-chain database (#411)", () => {
+  it("prepare isolates chains under parley home and creates the parent before spawn", async () => {
+    const adapter = createOpencodeAdapter({ OPENCODE_DB: "operator.db" });
+    const first = await adapter.prepare(spec(), HUB);
+    const other = await adapter.prepare(spec({ id: "t2", attemptRootId: "t2" }), HUB);
+    expect(first.env.OPENCODE_DB).toBe(path.join(home, "vendors", "opencode", "chains", "t1", "opencode.db"));
+    expect(other.env.OPENCODE_DB).toBe(path.join(home, "vendors", "opencode", "chains", "t2", "opencode.db"));
+    expect(fs.statSync(path.dirname(first.env.OPENCODE_DB!)).isDirectory()).toBe(true);
+    expect(first.env.XDG_DATA_HOME).toBeUndefined();
+    expect(first.diagnostics?.join("\n")).toMatch(/OPENCODE_DB.*1\.18\.32/);
+  });
+
+  it("stall resume, resumed fix and fresh fix reuse attempt 1's database", async () => {
+    const adapter = createOpencodeAdapter({});
+    const first = await adapter.prepare(spec(), HUB);
+    // Stand in for the vendor creating its database at launch.
+    fs.writeFileSync(first.env.OPENCODE_DB!, "fake database");
+    const stalled = await adapter.resume(spec({ sessionId: "ses_1", opencodeChainSession: true }), HUB);
+    const fixed = await adapter.resume(spec({ id: "t2", sessionId: "ses_1", opencodeChainSession: true }), HUB);
+    const fresh = await adapter.prepare(spec({ id: "t3" }), HUB);
+    for (const plan of [stalled, fixed, fresh]) {
+      expect(plan.env.OPENCODE_DB).toBe(first.env.OPENCODE_DB);
+    }
+  });
+
+  it("legacy provenance keeps the shared default even when another attempt created a chain DB", async () => {
+    const adapter = createOpencodeAdapter({});
+    const fresh = await adapter.prepare(spec(), HUB);
+    fs.writeFileSync(fresh.env.OPENCODE_DB!, "fake");
+    const legacy = await adapter.resume(spec({ sessionId: "ses_legacy" }), HUB);
+    expect(legacy.env).not.toHaveProperty("OPENCODE_DB");
+    expect(legacy.diagnostics?.join("\n")).toMatch(/legacy.*shared default/);
+  });
+
+  it("legacy resume leaves inherited OPENCODE_DB untouched and diagnoses it", async () => {
+    const plan = await createOpencodeAdapter({ OPENCODE_DB: "operator.db" }).resume(
+      spec({ sessionId: "ses_legacy" }), HUB,
+    );
+    expect(plan.env).not.toHaveProperty("OPENCODE_DB");
+    expect(plan.diagnostics?.join("\n")).toMatch(/legacy.*operator.db/);
+    expect(fs.existsSync(path.join(home, "vendors", "opencode", "chains"))).toBe(false);
   });
 });

@@ -44,6 +44,8 @@ import {
   validateAnswers,
   type ChildChannel,
   type GitAuthFailCategoryWire,
+  type GcFailure,
+  type RunnerSessionProvenance,
   type HomePaths,
   type ParleyConfig,
   type ProfileConfig,
@@ -55,6 +57,13 @@ import {
   type WorkflowDefinition,
   type WorkflowStepNode,
 } from "@useparley/core";
+import {
+  opencodeLegacyDiagnostic,
+  OPENCODE_LEGACY_DIAG_PREFIX,
+  opencodeSpawnEnv,
+  sweepOpencodeDatabases,
+  type OpencodeDatabaseEntry,
+} from "./opencode-db.js";
 import { resolveRepoIdentity } from "./repo-identity.js";
 import {
   detectHarnessesDetailed,
@@ -88,6 +97,10 @@ import {
 } from "./adapters/types.js";
 import {
   answerQaTurn,
+  attemptRootId,
+  opencodeChainSession,
+  setOpencodeChainSession,
+  retainedAttemptRoots,
   currentSeq,
   deleteSession,
   deleteTask,
@@ -96,6 +109,7 @@ import {
   getRunBlockReason,
   getRunSeq,
   getRunner,
+  getMeta,
   getSession,
   getTask,
   isRunTerminalState,
@@ -527,16 +541,18 @@ export interface GcResult {
   dry_run: boolean;
   /** Tasks purged (or listed when dry-run). */
   removed: number;
-  /** Sum of estimated on-disk bytes for removed (or listed) tasks + runs. */
+  /** Sum of estimated on-disk bytes for removed (or listed) tasks, runs and chain databases. */
   freed_bytes: number;
   tasks: GcTaskEntry[];
+  /** Orphan chain directories removed (or that would be removed). */
+  opencode_databases: OpencodeDatabaseEntry[];
   /**
    * Runs decayed (or listed when dry-run): `purged_at` stamp + scratch
    * subtree removal (#244). Empty when no terminal run is past the cutoff.
    */
   runs: GcRunEntry[];
-  /** Per-task / per-run failures that did not block the rest. */
-  failed: { task_id?: string; run_id?: string; error: string }[];
+  /** Task, run, chain, or sweep failures that did not block the rest. */
+  failed: GcFailure[];
 }
 
 export interface DelegateRequest {
@@ -2474,7 +2490,7 @@ export class TaskEngine {
     const expired = listExpiredTasks(this.db, cutoffIso);
 
     const tasks: GcTaskEntry[] = [];
-    const failed: { task_id?: string; run_id?: string; error: string }[] = [];
+    const failed: GcFailure[] = [];
     let freed = 0;
 
     for (const task of expired) {
@@ -2554,6 +2570,17 @@ export class TaskEngine {
       freed += bytes;
     }
 
+    const opencodeDatabases = sweepOpencodeDatabases(
+      this.paths.home,
+      retainedAttemptRoots(this.db, dryRun ? tasks.map((t) => t.task_id) : []),
+      (root, err) => failed.push({
+        ...(root === null ? { sweep: "opencode_databases" as const } : { chain_root_id: root }),
+        error: `opencode database: ${errorMessage(err)}`,
+      }),
+      { dryRun },
+    );
+    freed += opencodeDatabases.reduce((sum, entry) => sum + entry.bytes, 0);
+
     // Sessions: reap verifiably-dead anchors (#280), then drop rows older than
     // the retention cutoff (#162). Dry-run still only reports tasks (session
     // rows are tiny).
@@ -2582,6 +2609,7 @@ export class TaskEngine {
 
     return {
       dry_run: dryRun,
+      opencode_databases: opencodeDatabases,
       removed: tasks.length,
       freed_bytes: freed,
       tasks,
@@ -4080,6 +4108,7 @@ export class TaskEngine {
     const meta = this.readRunnerMeta(task.id);
     return {
       task_id: task.id,
+      attempt_root_id: attemptRootId(this.db, task.id),
       name: task.name,
       prompt: task.parent_task_id !== null && task.resumed !== 1
         ? composeFreshFixBody(
@@ -4249,7 +4278,7 @@ export class TaskEngine {
    * `POST /runner/tasks/:id/events` — append raw vendor JSONL and run the same
    * parseEvent-based usage/session extraction as the local stream path.
    */
-  processRunnerEvents(taskId: string, runnerName: string, lines: string[]): void {
+  processRunnerEvents(taskId: string, runnerName: string, lines: string[], provenance?: RunnerSessionProvenance): void {
     const task = getTask(this.db, taskId);
     if (!task) throw new DelegateError(`no such task: ${taskId}`);
     if (task.runner !== runnerName) {
@@ -4286,6 +4315,10 @@ export class TaskEngine {
     let sessionChanged = false;
 
     for (const line of lines) {
+      if (line.startsWith(VENDOR_DIAG_PREFIX)) {
+        appendDiag.push(`${new Date().toISOString()} ${line}`);
+        continue;
+      }
       appendRaw.push(line);
       const lineEvents = adapter.parseEvent(line);
       if (lineEvents.length === 0) continue;
@@ -4319,7 +4352,11 @@ export class TaskEngine {
 
     const patch: TaskDataPatch = {};
     if (usageChanged && usage !== undefined) Object.assign(patch, this.usagePatch(usage));
-    if (sessionChanged && sessionId !== undefined) patch.session_id = sessionId;
+    if (sessionChanged && sessionId !== undefined) {
+      patch.session_id = sessionId;
+      // Same-protocol older runners omit provenance and use the operator DB.
+      if (task.vendor === "opencode") setOpencodeChainSession(this.db, task.id, provenance?.opencode_chain_session === true);
+    }
     if (Object.keys(patch).length > 0) updateTask(this.db, taskId, patch);
   }
 
@@ -4447,20 +4484,27 @@ export class TaskEngine {
     if (vendorCfg?.bin !== undefined && argv.length > 0) {
       argv[0] = vendorCfg.bin;
     }
-    return {
-      ...plan,
-      argv,
-      env: {
-        ...plan.env,
-        ...(vendorCfg?.env ?? {}),
-        ...(profileCfg?.env ?? {}),
-      },
-    };
+    const env = { ...plan.env, ...(vendorCfg?.env ?? {}), ...(profileCfg?.env ?? {}) };
+    if (vendorId === "opencode" && plan.env.OPENCODE_DB !== undefined) {
+      env.OPENCODE_DB = plan.env.OPENCODE_DB;
+    }
+    const diagnostics = plan.diagnostics?.map((line) =>
+      line.startsWith(OPENCODE_LEGACY_DIAG_PREFIX)
+        ? opencodeLegacyDiagnostic(opencodeSpawnEnv(process.env, env)) : line,
+    );
+    return { ...plan, argv, env, diagnostics };
   }
 
   private buildSpec(task: TaskRow): TaskSpec {
+    const chainSession = opencodeChainSession(this.db, task.id);
     return {
       id: task.id,
+      attemptRootId: attemptRootId(this.db, task.id),
+      opencodeChainSession: chainSession,
+      ...(hasRunnerAffinity(task) && (chainSession || task.session_id === null) ? {
+        opencodeRunner: { name: task.runner!, daemonId: getMeta(this.db, "opencode_namespace_id")! },
+      } : {}),
+      parleyHome: this.paths.home,
       name: task.name,
       prompt: task.prompt ?? "",
       vendor: task.vendor ?? "",
@@ -6536,6 +6580,10 @@ export class TaskEngine {
         throw new DelegateError(`task ${task.id}: process group ${currentGroup} has not been observed empty; cannot respawn`);
       }
 
+      if (task.vendor === "opencode" && !task.session_id && !this.profileUsesLaunchTemplate(task.profile)) {
+        setOpencodeChainSession(this.db, task.id);
+      }
+
       // Engine-side hub injection for every adapter (ADR-0011): children reach
       // the REST/CLI fallback via these, independent of MCP config quality.
       const hubUrl = this.hubBaseUrl();
@@ -6608,7 +6656,9 @@ export class TaskEngine {
       // without signalling the daemon or another task's vendor.
       child = spawn(command, args, {
         cwd: plan.cwd,
-        env: { ...process.env, ...planEnv },
+        env: task.vendor === "opencode"
+          ? opencodeSpawnEnv(process.env, planEnv)
+          : { ...process.env, ...planEnv },
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       });

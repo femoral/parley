@@ -20,6 +20,18 @@ human/agent driving parley is the **orchestrator**.
   refreshed on every successful bind) lapses. Only live sessions count for
   workspace-fallback binding and ambiguity; `parley gc` deletes dead/expired
   rows — provenance is already snapshotted onto tasks/runs (ADR-0024).
+- **Attempt chain** — the original delegation plus all tasks created by
+  `parley fix` from it or its descendants. A fresh fix starts a new vendor
+  session while remaining in the same chain. The chain keeps its identity
+  even after its original task expires.
+- **Chain database** — the opencode session store owned by an attempt chain on
+  its execution host. Sessions created with chain isolation share that store;
+  other chains and the operator's interactive sessions have separate stores.
+  Local daemon chains and each runner's chains are independent, including
+  runners serving different daemons. A store survives as long as any task in
+  the chain remains. Session database provenance belongs to each session:
+  legacy sessions keep the operator database even after a fresh fix creates a
+  chain database. Unreported runner provenance means legacy (ADR-0037).
 - **Task state** — exact vocabulary: `pending`, `running`, `awaiting_answer`,
   `stalled`, `completed`, `failed`, `cancelled`. Terminal states: `completed`,
   `failed`, `cancelled`.

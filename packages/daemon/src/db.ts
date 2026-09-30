@@ -937,6 +937,24 @@ const MIGRATIONS: string[] = [
    CREATE INDEX tasks_session_attention ON tasks(orchestrator_session_id, (CASE state WHEN 'awaiting_answer' THEN '0' WHEN 'stalled' THEN '1' ELSE '2' END || ':' || updated_at), id) WHERE state IN ('awaiting_answer','stalled','failed');`,
   // #405: retain the task process boundary across daemon restarts.
   `ALTER TABLE tasks ADD COLUMN process_group_id INTEGER;`,
+  // #411: every surviving attempt keeps its first-task identity even after gc
+  // purges ancestors. Only task_id is a foreign key: the root may be gone.
+  `CREATE TABLE task_attempt_roots (
+     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+     root_id TEXT NOT NULL
+   );
+   CREATE INDEX task_attempt_roots_root ON task_attempt_roots(root_id);
+   WITH RECURSIVE chains(task_id, root_id) AS (
+     SELECT id, COALESCE(parent_task_id, id) FROM tasks t
+     WHERE parent_task_id IS NULL OR NOT EXISTS (
+       SELECT 1 FROM tasks p WHERE p.id = t.parent_task_id
+     )
+     UNION ALL
+     SELECT t.id, c.root_id FROM tasks t JOIN chains c ON t.parent_task_id = c.task_id
+   )
+   INSERT INTO task_attempt_roots SELECT task_id, root_id FROM chains;`,
+  // #411: database provenance belongs to each vendor session, not its chain.
+  `ALTER TABLE task_attempt_roots ADD COLUMN opencode_chain_session INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /** How many schema migrations have been applied — equals `PRAGMA user_version` after open. */
@@ -1485,6 +1503,29 @@ export function clearSessionPanic(db: DatabaseHandle, sessionId: string): boolea
   return true;
 }
 
+/** Unstamped sessions predate chain isolation and retain the operator database. */
+export function opencodeChainSession(db: DatabaseHandle, taskId: string): boolean {
+  const row = db.prepare("SELECT opencode_chain_session FROM task_attempt_roots WHERE task_id = ?").get(taskId) as { opencode_chain_session: number } | undefined;
+  return row?.opencode_chain_session === 1;
+}
+
+export function setOpencodeChainSession(db: DatabaseHandle, taskId: string, isolated = true): void {
+  db.prepare("UPDATE task_attempt_roots SET opencode_chain_session = ? WHERE task_id = ?").run(isolated ? 1 : 0, taskId);
+}
+
+/** Stable attempt-chain identity, unaffected by purging parent task rows. */
+export function attemptRootId(db: DatabaseHandle, taskId: string): string {
+  const row = db.prepare("SELECT root_id FROM task_attempt_roots WHERE task_id = ?").get(taskId);
+  return row === undefined ? taskId : String(row.root_id);
+}
+
+/** All retained chains, including terminal rows still inside retention. */
+export function retainedAttemptRoots(db: DatabaseHandle, excludedTaskIds: Iterable<string> = []): string[] {
+  const excluded = new Set(excludedTaskIds);
+  const rows = db.prepare("SELECT task_id, root_id FROM task_attempt_roots").all() as { task_id: string; root_id: string }[];
+  return [...new Set(rows.filter((row) => !excluded.has(row.task_id)).map((row) => row.root_id))];
+}
+
 /**
  * Insert a new task in `pending` state and return its row. The id is allocated
  * by the caller (via `nextTaskId`) because worktree creation — which names its
@@ -1494,57 +1535,73 @@ export function insertTask(db: DatabaseHandle, task: NewTask): TaskRow {
   const now = new Date().toISOString();
   const attempt = task.attempt ?? 1;
   const resumed = task.resumed === true ? 1 : 0;
-  db.prepare(
-    `INSERT INTO tasks
-       (id, name, vendor, model, effort, profile, runner, repo, repo_key, repo_fetch_url,
-        state, created_at, updated_at,
-        cwd, prompt, session_id, orchestrator_session_id, worktree, branch, base_sha, sandbox,
-        network, answer_timeout_ms, report_schema, size, difficulty, type,
-        parent_task_id, attempt, resumed, model_source, effort_source,
-        orch_harness, orch_model, orch_effort,
-        run_id, node, iteration, slot, placement)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    task.id,
-    task.name,
-    task.vendor,
-    task.model,
-    task.effort,
-    task.profile,
-    task.runner ?? null,
-    task.repo,
-    task.repo_key ?? null,
-    task.repo_fetch_url ?? null,
-    now,
-    now,
-    task.cwd,
-    task.prompt,
-    task.session_id ?? null,
-    task.orchestrator_session_id,
-    task.worktree,
-    task.branch,
-    task.base_sha,
-    task.sandbox,
-    task.network ? 1 : 0,
-    task.answer_timeout_ms,
-    task.report_schema,
-    task.size,
-    task.difficulty,
-    task.type,
-    task.parent_task_id ?? null,
-    attempt,
-    resumed,
-    task.model_source ?? null,
-    task.effort_source ?? null,
-    task.orch_harness ?? null,
-    task.orch_model ?? null,
-    task.orch_effort ?? null,
-    task.run_id ?? null,
-    task.node ?? null,
-    task.iteration ?? null,
-    task.slot ?? null,
-    task.placement ?? null,
-  );
+  // Savepoints preserve atomicity when a bulk caller already owns a transaction.
+  db.exec("SAVEPOINT insert_task");
+  try {
+    db.prepare(
+      `INSERT INTO tasks
+         (id, name, vendor, model, effort, profile, runner, repo, repo_key, repo_fetch_url,
+          state, created_at, updated_at,
+          cwd, prompt, session_id, orchestrator_session_id, worktree, branch, base_sha, sandbox,
+          network, answer_timeout_ms, report_schema, size, difficulty, type,
+          parent_task_id, attempt, resumed, model_source, effort_source,
+          orch_harness, orch_model, orch_effort,
+          run_id, node, iteration, slot, placement)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      task.id,
+      task.name,
+      task.vendor,
+      task.model,
+      task.effort,
+      task.profile,
+      task.runner ?? null,
+      task.repo,
+      task.repo_key ?? null,
+      task.repo_fetch_url ?? null,
+      now,
+      now,
+      task.cwd,
+      task.prompt,
+      task.session_id ?? null,
+      task.orchestrator_session_id,
+      task.worktree,
+      task.branch,
+      task.base_sha,
+      task.sandbox,
+      task.network ? 1 : 0,
+      task.answer_timeout_ms,
+      task.report_schema,
+      task.size,
+      task.difficulty,
+      task.type,
+      task.parent_task_id ?? null,
+      attempt,
+      resumed,
+      task.model_source ?? null,
+      task.effort_source ?? null,
+      task.orch_harness ?? null,
+      task.orch_model ?? null,
+      task.orch_effort ?? null,
+      task.run_id ?? null,
+      task.node ?? null,
+      task.iteration ?? null,
+      task.slot ?? null,
+      task.placement ?? null,
+    );
+    db.prepare("INSERT INTO task_attempt_roots (task_id, root_id) VALUES (?, ?)").run(
+      task.id,
+      task.parent_task_id ? attemptRootId(db, task.parent_task_id) : task.id,
+    );
+    if (task.resumed && task.parent_task_id && opencodeChainSession(db, task.parent_task_id)) {
+      setOpencodeChainSession(db, task.id);
+    }
+    db.exec("RELEASE insert_task");
+  } catch (err) {
+    db.exec("ROLLBACK TO insert_task");
+    db.exec("RELEASE insert_task");
+    throw err;
+  }
   return getTask(db, task.id)!;
 }
 

@@ -11,6 +11,7 @@ import {
   deriveRunnerStatus,
   eventNameForState,
   getConfigPath,
+  gcFailureLabel,
   isMetricsGroupBy,
   isRunMetricsGroupBy,
   isTerminalState,
@@ -58,6 +59,7 @@ import {
 import {
   countUnsettledTasks,
   deleteRunner,
+  retainedAttemptRoots,
   deleteStaleRunners,
   getDeliverable,
   getMeta,
@@ -174,7 +176,7 @@ function scheduleRetentionGc(
           (result.failed.length > 0 ? `, ${result.failed.length} failure(s)` : ""),
       );
       for (const f of result.failed) {
-        const who = f.task_id ?? f.run_id ?? "?";
+        const who = gcFailureLabel(f);
         appendDaemonDiag(paths, `gc: ${who} failed: ${f.error}`);
       }
     } catch (err) {
@@ -3061,6 +3063,9 @@ function createHandler(
   db: DatabaseHandle,
   adapters: Map<string, VendorAdapter>,
 ): http.RequestListener {
+  // Task ids are only unique within this DB; preserve its namespace on restart.
+  const opencodeNamespaceId = getMeta(db, "opencode_namespace_id") ?? crypto.randomUUID();
+  setMeta(db, "opencode_namespace_id", opencodeNamespaceId);
   return (req, res) => {
     void (async () => {
       const method = req.method ?? "GET";
@@ -3172,6 +3177,8 @@ function createHandler(
             name: row.name,
             registered_at: row.registered_at,
             last_seen: row.last_seen,
+            retained_attempt_roots: retainedAttemptRoots(db),
+            opencode_namespace_id: opencodeNamespaceId,
           });
           return;
         }
@@ -3283,6 +3290,10 @@ function createHandler(
             sendJson(res, 400, { error: "lines must be an array of strings" });
             return;
           }
+          if (body.opencode_chain_session !== undefined && typeof body.opencode_chain_session !== "boolean") {
+            sendJson(res, 400, { error: "opencode_chain_session must be a boolean" });
+            return;
+          }
           const lines: string[] = [];
           for (const line of body.lines) {
             if (typeof line !== "string") {
@@ -3292,7 +3303,7 @@ function createHandler(
             lines.push(line);
           }
           try {
-            engine.processRunnerEvents(taskId, runnerName, lines);
+            engine.processRunnerEvents(taskId, runnerName, lines, { opencode_chain_session: body.opencode_chain_session as boolean | undefined });
             touchRunnerLastSeen(db, runnerName);
             sendJson(res, 200, { ok: true });
           } catch (err) {

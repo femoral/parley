@@ -119,6 +119,43 @@ function taskExists(home: string, id: string): boolean {
 }
 
 describe("parley gc (#153)", () => {
+  it("lists orphan chain databases in dry-run and reports their freed bytes", async () => {
+    writeRetention(home, 30);
+    // Start the daemon before introducing an orphan: startup also runs retention.
+    await runCli(["gc", "--dry-run"], home);
+    const dir = path.join(home, "vendors", "opencode", "chains", "t9");
+    fs.mkdirSync(dir, { recursive: true });
+    for (const suffix of ["", "-wal", "-shm"]) fs.writeFileSync(path.join(dir, `opencode.db${suffix}`), "fake");
+    const preview = await runCli(["gc", "--dry-run"], home);
+    expect(preview.code).toBe(0);
+    expect(preview.stdout).toContain("Would remove 1 opencode chain database(s)");
+    expect(preview.stdout).toContain(dir);
+    expect(preview.stdout).toContain("12 B");
+    expect(fs.existsSync(dir)).toBe(true);
+    const result = await runCli(["gc", "--json"], home);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      freed_bytes: 12,
+      opencode_databases: [{ chain_root_id: "t9", directory: dir, bytes: 12 }],
+    });
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it("reports chain enumeration failures with a sweep label", async () => {
+    await runCli(["gc", "--dry-run"], home);
+    fs.mkdirSync(path.join(home, "vendors", "opencode"), { recursive: true });
+    fs.writeFileSync(path.join(home, "vendors", "opencode", "chains"), "not a directory");
+    const result = await runCli(["gc", "--json"], home);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).failed).toEqual([
+      { sweep: "opencode_databases", error: expect.stringContaining("ENOTDIR") },
+    ]);
+    const human = await runCli(["gc"], home);
+    expect(human.code).toBe(1);
+    expect(human.stderr).toContain("gc: opencode database sweep failed:");
+    expect(human.stderr).not.toContain("gc: ? failed");
+  });
+
   let home: string;
   const scratch: string[] = [];
 

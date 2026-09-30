@@ -263,7 +263,7 @@ describe("createLeaseHttpTransport", () => {
     await transport.heartbeat("task/1");
     // Wire phase may only claim worktree_created (#319 F3); client type enforces it.
     await transport.heartbeat("task/1", { phase: "worktree_created" });
-    await transport.events("task/1", ["line-a", "line-b"]);
+    await transport.events("task/1", ["line-a", "line-b"], { opencode_chain_session: true });
     await transport.branch("task/1", "parley/t1");
     await transport.fail("task/1", "gave up");
 
@@ -276,7 +276,7 @@ describe("createLeaseHttpTransport", () => {
     ]);
     expect(JSON.parse(calls[0]!.body)).toEqual({});
     expect(JSON.parse(calls[1]!.body)).toEqual({ phase: "worktree_created" });
-    expect(JSON.parse(calls[2]!.body)).toEqual({ lines: ["line-a", "line-b"] });
+    expect(JSON.parse(calls[2]!.body)).toEqual({ lines: ["line-a", "line-b"], opencode_chain_session: true });
     expect(JSON.parse(calls[3]!.body)).toEqual({ branch: "parley/t1" });
     expect(JSON.parse(calls[4]!.body)).toEqual({ error: "gave up" });
   });

@@ -1,5 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import readline from "node:readline";
+import { opencodeSpawnEnv, sweepOpencodeDatabases } from "@useparley/daemon/opencode-db.js";
 import {
   createLeaseHttpTransport,
   DEFAULT_RUNNER_REFINGERPRINT_MS,
@@ -160,6 +162,8 @@ export class RunnerLoop {
   private readonly log: (line: string) => void;
   private readonly env: NodeJS.ProcessEnv;
   private stopping = false;
+  private opencodeDaemonId: string;
+  private readonly opencodeUrlDaemonId: string;
   private adaptersReady: Promise<void>;
   private inFlight: { taskId: string; child: ChildProcess | null; proxy: HubProxy | null } | null =
     null;
@@ -167,6 +171,11 @@ export class RunnerLoop {
 
   constructor(private readonly options: RunnerLoopOptions) {
     this.env = options.env ?? process.env;
+    // Older daemons omit the persistent id; URL scopes their private namespace.
+    this.opencodeUrlDaemonId = createHash("sha256")
+      .update(options.config.daemonUrl.replace(/\/+$/, ""))
+      .digest("hex");
+    this.opencodeDaemonId = this.opencodeUrlDaemonId;
     this.transport =
       options.transport ??
       createLeaseHttpTransport({
@@ -253,8 +262,15 @@ export class RunnerLoop {
     });
   }
 
+  private executionGeneration = 0;
+
+  private opencodeRunnerNamespace(): NonNullable<TaskSpec["opencodeRunner"]> {
+    return { name: this.options.config.name, daemonId: this.opencodeDaemonId };
+  }
+
   /** Register (or re-register) with the daemon. Idempotent upsert server-side. */
   async register(): Promise<void> {
+    const generation = this.executionGeneration;
     await this.adaptersReady;
     const capabilities = await this.fingerprint();
     const vendorIds = capabilities.vendors.map((v) => v.id).join(",") || "(none)";
@@ -262,12 +278,27 @@ export class RunnerLoop {
       `registering name=${this.options.config.name} vendors=${vendorIds} ` +
         `protocol=${RUNNER_PROTOCOL_VERSION}`,
     );
-    await this.transport.register({
+    const registration = await this.transport.register({
       runner: this.options.config.name,
       protocol_version: RUNNER_PROTOCOL_VERSION,
       build_version: this.options.buildVersion ?? RUNNER_VERSION,
       capabilities,
     });
+    this.opencodeDaemonId = registration.opencode_namespace_id ?? this.opencodeDaemonId;
+    // The daemon owns retention. Offline/error/older-daemon responses never
+    // authorize deletion; re-registration applies its retained-root snapshot.
+    // Discard snapshots spanning execution, even if the lease has since finished.
+    if (registration.retained_attempt_roots !== undefined && this.inFlight === null && generation === this.executionGeneration) {
+      // Keep URL-fallback databases under retention after the daemon upgrades.
+      for (const daemonId of new Set([this.opencodeDaemonId, this.opencodeUrlDaemonId])) {
+        sweepOpencodeDatabases(
+          homePathsFromEnv(this.env).home,
+          registration.retained_attempt_roots,
+          (root, err) => this.log(`opencode database gc ${root === null ? "sweep" : root}: ${String(err)}`),
+          { graceMs: 10 * 60 * 1000, runner: { name: this.options.config.name, daemonId } },
+        );
+      }
+    }
   }
 
   /** Run until stopped. */
@@ -323,6 +354,7 @@ export class RunnerLoop {
         continue;
       }
       if (lease === null) continue; // poll window elapsed
+      this.executionGeneration++;
       if (this.stopping) {
         // Claimed but shutting down — fail so the task is not stuck running.
         try {
@@ -493,6 +525,9 @@ export class RunnerLoop {
       };
       const spec: TaskSpec = {
         id: taskId,
+        attemptRootId: lease.attempt_root_id ?? taskId,
+        parleyHome: homePathsFromEnv(this.env).home,
+        opencodeRunner: this.opencodeRunnerNamespace(),
         name: lease.name,
         prompt,
         vendor: lease.vendor,
@@ -511,6 +546,15 @@ export class RunnerLoop {
 
       let plan = await adapter.prepare(spec, hub);
       plan = applyLeaseEnv(plan, lease);
+      // Forward opencode prepare diagnostics; other vendors' prepare notes are
+      // still dropped on runners.
+      if (lease.vendor === "opencode" && plan.diagnostics?.length) {
+        try {
+          await this.transport.events(taskId, plan.diagnostics);
+        } catch (err) {
+          this.log(`opencode diagnostics ${taskId}: ${String(err)}`);
+        }
+      }
 
       if (plan.files.length > 0) {
         try {
@@ -589,6 +633,7 @@ export class RunnerLoop {
           /* leave for manual cleanup */
         }
       }
+      this.executionGeneration++;
       this.inFlight = null;
     }
   }
@@ -616,7 +661,9 @@ export class RunnerLoop {
 
     const child = spawn(command, args, {
       cwd: plan.cwd,
-      env: { ...process.env, ...planEnv },
+      env: _adapter.id === "opencode"
+        ? opencodeSpawnEnv(process.env, planEnv)
+        : { ...process.env, ...planEnv },
       stdio: ["ignore", "pipe", "pipe"],
     });
     if (this.inFlight) this.inFlight.child = child;
@@ -626,7 +673,9 @@ export class RunnerLoop {
     const flush = (): void => {
       if (pendingLines.length === 0) return;
       const batch = pendingLines.splice(0);
-      void this.transport.events(taskId, batch).catch((err: unknown) => {
+      void this.transport.events(taskId, batch, _adapter.id === "opencode"
+        ? { opencode_chain_session: plan.env.OPENCODE_DB !== undefined }
+        : undefined).catch((err: unknown) => {
         this.log(
           `events error for ${taskId}: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -741,14 +790,12 @@ function fullPrompt(
 }
 
 function applyLeaseEnv(plan: SpawnPlan, lease: RunnerLeaseSpec): SpawnPlan {
-  return {
-    ...plan,
-    env: {
-      ...plan.env,
-      ...lease.env,
-    },
-    // extra_args already folded into TaskSpec.extraArgs for the adapter.
-  };
+  const env = { ...plan.env, ...lease.env };
+  if (lease.vendor === "opencode" && plan.env.OPENCODE_DB !== undefined) {
+    env.OPENCODE_DB = plan.env.OPENCODE_DB;
+  }
+  // extra_args already folded into TaskSpec.extraArgs for the adapter.
+  return { ...plan, env };
 }
 
 function pushBranch(repoRoot: string, worktreePath: string, branch: string): void {

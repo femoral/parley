@@ -577,3 +577,49 @@ or ACP (`opencode acp`). Prefer **`run --format json`** as primary — verified 
 | [github.com/anomalyco/opencode](https://github.com/anomalyco/opencode) | Upstream |
 
 Research date: **2026-07-16**. Pin adapter comments to **1.18.2** and re-verify at implement time.
+
+## Attempt-chain database isolation (#411)
+
+Verified on **opencode 1.18.32** during triage: `OPENCODE_DB=<path>` creates
+and selects an alternate SQLite database; the parent directory must already
+exist. Sessions created there appear in `opencode session list` under the same
+env, and `run -s <session-id>` resumes them. Full XDG data-dir isolation would
+also move credentials, so Parley changes only `OPENCODE_DB`.
+
+Local daemon spawns select
+`<parley-home>/vendors/opencode/chains/<root-task-id>/opencode.db`. Runner
+spawns select
+`<parley-home>/vendors/opencode/runners/<runner-name>/<daemon-namespace-id>/chains/<root-task-id>/opencode.db`
+on their host. The daemon supplies a persistent database namespace ID on
+registration; older daemons fall back to a hash of the configured URL. Each
+sweeper owns only its own namespace, preventing local daemon gc and runner
+reconciliation from deleting each other's sessions or colliding task IDs
+across daemons.
+
+Fresh tasks and fixes create sessions there; their stall resumes and resumed
+fixes use that same database. Different chains use different files. Resume of
+a session without recorded chain provenance keeps the inherited/configured
+`OPENCODE_DB` (or shared default), with a diagnostic. Runners explicitly send
+`opencode_chain_session` with vendor events; absence means legacy, even for an
+opencode session event from an older runner. Diagnostic lines alone do not
+record session provenance. Retention removes the database directory and its
+WAL/SHM only after all chain task rows are gone (ADR-0037). A stalled runner
+task answered locally selects its runner namespace, allowing continuation
+when the daemon and runner share a parley home. Runner registration also
+reconciles the URL-hash fallback namespace after a persistent daemon ID
+becomes available, with the same retained roots, execution guard, and grace
+window. Databases are not moved between namespaces; daemon database resets
+and runner renames can leave old namespaces requiring manual cleanup
+(ADR-0037).
+
+To inspect a task, take the selected path from its `diag.log` and run on its
+execution host:
+
+```sh
+OPENCODE_DB=<chain-database-path> opencode session list
+OPENCODE_DB=<chain-database-path> opencode db path
+```
+
+The second command is the drift check if a future opencode version ignores the
+override. Spawn diagnostics name this check and the verified version. No real
+vendor probes or operator database reads are required by Parley's tests.
