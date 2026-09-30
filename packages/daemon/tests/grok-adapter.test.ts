@@ -65,7 +65,7 @@ function happyGrokBin(): string {
   const file = path.join(dir, "grok");
   fs.writeFileSync(
     file,
-    `#!/bin/sh\nif [ "$1" = "inspect" ]; then echo '{"permissions":{"loaded":0,"sources":[]}}'; fi\n`,
+    `#!/bin/sh\nif [ "$1" = "inspect" ]; then echo '{"permissions":{"loaded":0,"sources":[]},"projectTrusted":true,"mcpServers":[{"name":"parley"}]}'; fi\n`,
     { mode: 0o755 },
   );
   return file;
@@ -89,6 +89,7 @@ describe("grok adapter — prepare argv (golden)", () => {
       "streaming-json",
       "--no-auto-update",
       "--always-approve",
+      "--trust",
       "--cwd",
       "/work/tree",
     ]);
@@ -115,6 +116,7 @@ describe("grok adapter — prepare argv (golden)", () => {
       "streaming-json",
       "--no-auto-update",
       "--always-approve",
+      "--trust",
       "--cwd",
       "/work/tree",
       "--reasoning-effort",
@@ -167,6 +169,7 @@ describe("grok adapter — resume argv (golden)", () => {
       "streaming-json",
       "--no-auto-update",
       "--always-approve",
+      "--trust",
       "--cwd",
       "/work/tree",
     ]);
@@ -183,6 +186,16 @@ describe("grok adapter — resume argv (golden)", () => {
 });
 
 describe("grok adapter — env across the sandbox-posture matrix (golden)", () => {
+  it.each(["read-only", "workspace", "full"] as const)(
+    "trusts the task directory on fresh and resumed %s spawns (#408)",
+    async (sandbox) => {
+      const a = adapter();
+      const task = spec({ sandbox, sessionId: "sess-trust" });
+      expect((await a.prepare(task, HUB)).argv).toContain("--trust");
+      expect((await a.resume(task, HUB)).argv).toContain("--trust");
+    },
+  );
+
   /** Default gitdirs used by matrix content assertions (worktree-shaped task). */
   const GIT_DIR = "/repo/.git/worktrees/t7";
   const GIT_COMMON = "/repo/.git";
@@ -690,9 +703,95 @@ describe("grok adapter — preflight permission probe (#186 / #247)", () => {
     "(bubblewrap missing/unusable). Refusing to start with denied paths unprotected. " +
     "(bwrap exec failed: No such file or directory (os error 2))";
 
+  it.each([
+    {
+      name: "untrusted project",
+      projectTrusted: false,
+      mcpServers: [{ name: "parley" }],
+      diagnostic: /^PARLEY-DIAG mcp_probe projectTrusted=false/,
+    },
+    {
+      name: "missing parley server",
+      projectTrusted: true,
+      mcpServers: [{ name: "other" }],
+      diagnostic: /^PARLEY-DIAG mcp_probe missing parley server/,
+    },
+  ])("reports $name on fresh and resumed spawns in every posture (#408)", async (probe) => {
+    const bin = inspectStub(JSON.stringify({
+      permissions: { loaded: 0, sources: [] },
+      projectTrusted: probe.projectTrusted,
+      mcpServers: probe.mcpServers,
+    }));
+    const a = createGrokAdapter({ PARLEY_GROK_BIN: bin });
+    for (const sandbox of ["read-only", "workspace", "full"] as const) {
+      const task = spec({ cwd: probeCwd(), sandbox, sessionId: "sess-mcp" });
+      for (const plan of [await a.prepare(task, HUB), await a.resume(task, HUB)]) {
+        expect(plan.diagnostics).toHaveLength(1);
+        expect(plan.diagnostics![0]).toMatch(probe.diagnostic);
+        expect(plan.diagnostics![0]).toContain("--trust");
+        expect(plan.diagnostics![0]).toContain("grok inspect --json --trust");
+      }
+    }
+  });
+
+  it.each(["read-only", "workspace", "full"] as const)(
+    "preflight uses --trust, the generated config and the %s child env (#408)",
+    async (sandbox) => {
+      const bin = stubBin(`if [ "$1" = "inspect" ]; then
+  case " $* " in
+    *" --trust "*) ;;
+    *) echo '{"projectTrusted":false,"mcpServers":[],"permissions":{"loaded":0}}'; exit 0 ;;
+  esac
+  if [ ! -f .grok/config.toml ] || ! grep -q '\\[mcp_servers.parley\\]' .grok/config.toml; then
+    echo '{"projectTrusted":true,"mcpServers":[],"permissions":{"loaded":0}}'; exit 0
+  fi
+  if [ "$MCP_TIMEOUT" != "30000" ] || [ "$_GROK_CLAUDE_MARKER_OVERRIDE" != "1" ]; then exit 3; fi
+  if [ "$GROK_SANDBOX" != "${sandbox === "full" ? "off" : "parley-restricted"}" ]; then exit 3; fi
+  echo '{"projectTrusted":true,"mcpServers":[{"name":"parley","status":"started"}],"permissions":{"loaded":0}}'
+fi`);
+      const a = createGrokAdapter({ PARLEY_GROK_BIN: bin });
+      const task = spec({ cwd: probeCwd(), sandbox, sessionId: "sess-trust" });
+      expect((await a.prepare(task, HUB)).diagnostics).toEqual([]);
+      expect((await a.resume(task, HUB)).diagnostics).toEqual([]);
+    },
+  );
+
+  it("reports both MCP mismatches even when the permission shape drifts (#408)", async () => {
+    const bin = inspectStub('{"projectTrusted":false,"mcpServers":[]}');
+    const plan = await createGrokAdapter({ PARLEY_GROK_BIN: bin }).prepare(
+      spec({ cwd: probeCwd() }), HUB,
+    );
+    expect(plan.diagnostics).toEqual([
+      expect.stringMatching(/^PARLEY-DIAG permission_probe failed:/),
+      expect.stringMatching(/^PARLEY-DIAG mcp_probe projectTrusted=false/),
+      expect.stringMatching(/^PARLEY-DIAG mcp_probe missing parley server/),
+    ]);
+  });
+
+  it("reports missing inspect MCP fields instead of silently accepting shape drift (#408)", async () => {
+    const bin = inspectStub('{"permissions":{"loaded":0}}');
+    const plan = await createGrokAdapter({ PARLEY_GROK_BIN: bin }).prepare(
+      spec({ cwd: probeCwd() }), HUB,
+    );
+    expect(plan.diagnostics).toEqual([
+      expect.stringMatching(/^PARLEY-DIAG mcp_probe projectTrusted=unknown/),
+      expect.stringMatching(/^PARLEY-DIAG mcp_probe missing parley server/),
+    ]);
+  });
+
+  it("recognizes a parley server in a name-keyed MCP map (#408)", async () => {
+    const bin = inspectStub(
+      '{"permissions":{"loaded":0},"projectTrusted":true,"mcpServers":{"parley":{"type":"http"}}}',
+    );
+    const plan = await createGrokAdapter({ PARLEY_GROK_BIN: bin }).prepare(
+      spec({ cwd: probeCwd() }), HUB,
+    );
+    expect(plan.diagnostics).toEqual([]);
+  });
+
   it("emits a tagged diagnostic when Claude permission rules would load", async () => {
     const bin = inspectStub(
-      '{"permissions":{"loaded":9,"sources":["~/.claude/settings.json (settings)"]}}',
+      '{"permissions":{"loaded":9,"sources":["~/.claude/settings.json (settings)"]},"projectTrusted":true,"mcpServers":[{"name":"parley"}]}',
     );
     const plan = await createGrokAdapter({ PARLEY_GROK_BIN: bin }).prepare(
       spec({ cwd: probeCwd() }),
@@ -704,7 +803,7 @@ describe("grok adapter — preflight permission probe (#186 / #247)", () => {
   });
 
   it("stays quiet when zero rules load (the expected post-#179 state)", async () => {
-    const bin = inspectStub('{"permissions":{"loaded":0,"sources":[]}}');
+    const bin = inspectStub('{"permissions":{"loaded":0,"sources":[]},"projectTrusted":true,"mcpServers":[{"name":"parley"}]}');
     const plan = await createGrokAdapter({ PARLEY_GROK_BIN: bin }).prepare(
       spec({ cwd: probeCwd() }),
       HUB,
@@ -713,7 +812,7 @@ describe("grok adapter — preflight permission probe (#186 / #247)", () => {
   });
 
   it("probes resumes with the same tripwire", async () => {
-    const bin = inspectStub('{"permissions":{"loaded":2,"sources":[]}}');
+    const bin = inspectStub('{"permissions":{"loaded":2,"sources":[]},"projectTrusted":true,"mcpServers":[{"name":"parley"}]}');
     const plan = await createGrokAdapter({ PARLEY_GROK_BIN: bin }).resume(
       spec({ cwd: probeCwd(), sessionId: "sess-1" }),
       HUB,
@@ -724,7 +823,7 @@ describe("grok adapter — preflight permission probe (#186 / #247)", () => {
   it("is fail-open: missing binary and shape drift become diagnostics under workspace", async () => {
     const cases = [
       path.join(os.tmpdir(), "parley-no-such-grok"), // ENOENT
-      inspectStub('{"unexpected":true}'), // shape drift must not disarm the tripwire
+      inspectStub('{"unexpected":true,"projectTrusted":true,"mcpServers":[{"name":"parley"}]}'), // shape drift must not disarm the tripwire
     ];
     for (const bin of cases) {
       const plan = await createGrokAdapter({ PARLEY_GROK_BIN: bin }).prepare(
@@ -804,7 +903,7 @@ describe("grok adapter — preflight permission probe (#186 / #247)", () => {
     return stubBin(
       `if [ "$1" = "inspect" ]; then
   if [ -f .grok/sandbox.toml ]; then
-    echo '{"permissions":{"loaded":0,"sources":[]}}'
+    echo '{"permissions":{"loaded":0,"sources":[]},"projectTrusted":true,"mcpServers":[{"name":"parley"}]}'
     exit 0
   fi
   echo "Custom sandbox profile 'parley-restricted' not found" >&2

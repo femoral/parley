@@ -37,6 +37,13 @@ import { writeMaterializedFiles } from "../worktree.js";
  * `--always-approve`; the Claude/Cursor config scanners are turned off per child
  * so the user's Claude setup never bleeds into the delegated task.
  *
+ * Grok 1.0.x gates project MCP on folder trust (#408). Every fresh/resumed
+ * child and inspect probe passes `--trust` so the project-scoped parley hub
+ * can start in an otherwise untrusted task directory. This also enables the
+ * delegated repo's own grok hooks, instructions, skills and permission rules.
+ * Unsandboxed (`full`) grok may persist a trust entry per task directory in
+ * the operator's grok trust store; parley does not manage or clean up entries.
+ *
  * The streaming-json event schema and exit codes are undocumented and the binary
  * auto-updates ~daily, so `--no-auto-update` pins the version and `parseEvent` is
  * deliberately tolerant: any unknown or changed line yields `[]` and the raw
@@ -81,7 +88,7 @@ const CLAUDE_SCANNER_VARS = [
 const CLAUDE_PERMISSION_IMPORT_OVERRIDE = "_GROK_CLAUDE_MARKER_OVERRIDE";
 
 /**
- * Upper bound on the preflight `grok inspect --json` permission probe (#186).
+ * Upper bound on the preflight `grok inspect --json --trust` probe (#186/#408).
  * Most failure modes are still fail-open (tagged diagnostics). Sandboxed
  * postures that cannot start the child are fail-closed in prepare (#247).
  * Observed latency ~50ms.
@@ -249,6 +256,31 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+/** Fail-open tripwire for the project-scoped hub's folder-trust gate (#408). */
+function grokMcpDiagnostics(inspect: Record<string, unknown>): string[] {
+  const diagnostics: string[] = [];
+  if (inspect.projectTrusted !== true) {
+    const trusted = inspect.projectTrusted === false ? "false" : "unknown";
+    diagnostics.push(
+      `${VENDOR_DIAG_PREFIX} mcp_probe projectTrusted=${trusted} despite --trust — ` +
+      "project MCP may not start; check folder trust and grok version with " +
+      "`grok inspect --json --trust` in the task directory",
+    );
+  }
+  const servers = inspect.mcpServers;
+  const hasParley = Array.isArray(servers)
+    ? servers.some((server) => asRecord(server)?.name === "parley")
+    : asRecord(asRecord(servers)?.parley) !== undefined;
+  if (!hasParley) {
+    diagnostics.push(
+      `${VENDOR_DIAG_PREFIX} mcp_probe missing parley server despite --trust — ` +
+      "submit_report and ask_orchestrator may be unavailable; check " +
+      "`.grok/config.toml` and `grok inspect --json --trust` in the task directory",
+    );
+  }
+  return diagnostics;
 }
 
 function isTomlTable(value: TomlValue | undefined): value is TomlTable {
@@ -657,7 +689,10 @@ const GROK_ENFORCEMENT: AdapterEnforcement = {
     level: "enforced",
     via: "bubblewrap OS sandbox + worktree gitdir grants; fail-closed without bwrap (#247/#278)",
   },
-  full: { level: "enforced", via: "GROK_SANDBOX=off" },
+  full: {
+    level: "enforced",
+    via: "GROK_SANDBOX=off; --trust may persist folder trust in the operator's grok trust store (#408)",
+  },
   "network:false": {
     level: "enforced",
     via: "restrict_network in custom sandbox profile (sandboxed postures; ignored for full)",
@@ -878,14 +913,14 @@ export function createGrokAdapter(env: NodeJS.ProcessEnv = process.env): VendorA
   }
 
   /**
-   * Preflight permission probe (#186 / #247): run `grok inspect --json` with
-   * the child's exact cwd and env posture.
+   * Preflight probe (#186 / #247 / #408): run `grok inspect --json --trust`
+   * with the child's exact cwd and env posture, including its trust flag.
    *
    * Callers must materialize {@link files} into `task.cwd` first (#334) so a
    * sandboxed inspect sees `.grok/sandbox.toml` (and project config) the same
    * way the child will after the engine's pre-spawn write.
    *
-   * Two jobs:
+   * Three jobs:
    * 1. Permission tripwire (#186): report Claude-settings permission rules that
    *    would load despite the `#179` gate. Fail-open on shape drift / missing
    *    binary / timeout.
@@ -895,11 +930,13 @@ export function createGrokAdapter(env: NodeJS.ProcessEnv = process.env): VendorA
    *    error. Grok's inspect path *is* the child's startup path for the
    *    sandbox, so a refuse-to-start here would otherwise become an opaque
    *    child exit with empty stdout.
+   * 3. Project-MCP tripwire (#408): report an untrusted project or missing
+   *    parley server despite `--trust`. Fail-open with actionable diagnostics.
    */
   async function permissionProbe(task: TaskSpec, childEnv: Record<string, string>): Promise<string[]> {
     let stdout: string;
     try {
-      stdout = await runProbe(bin, ["inspect", "--json"], {
+      stdout = await runProbe(bin, ["inspect", "--json", "--trust"], {
         cwd: task.cwd,
         // Mirror the engine's spawn env exactly ({...process.env, ...plan.env})
         // so the probe sees the child's posture, not the daemon's.
@@ -913,12 +950,12 @@ export function createGrokAdapter(env: NodeJS.ProcessEnv = process.env): VendorA
       return [];
     }
 
-    // Probe exited 0 — permission tripwire only (always fail-open on shape drift).
+    // Probe exited 0 — permission and project-MCP tripwires remain fail-open.
     try {
-      const parsed = JSON.parse(stdout) as {
-        permissions?: { loaded?: unknown; sources?: unknown };
-      };
-      const loaded = parsed.permissions?.loaded;
+      const parsed = asRecord(JSON.parse(stdout)) ?? {};
+      const mcpDiagnostics = grokMcpDiagnostics(parsed);
+      const permissions = asRecord(parsed.permissions);
+      const loaded = permissions?.loaded;
       if (typeof loaded !== "number") {
         const decision = decideGrokPermissionProbe(
           {
@@ -927,17 +964,16 @@ export function createGrokAdapter(env: NodeJS.ProcessEnv = process.env): VendorA
           },
           task.sandbox,
         );
-        return decision.action === "diagnostic" ? [decision.text] : [];
+        return [...(decision.action === "diagnostic" ? [decision.text] : []), ...mcpDiagnostics];
       }
-      const sources = Array.isArray(parsed.permissions?.sources)
-        ? parsed.permissions.sources.filter((s): s is string => typeof s === "string").join(", ")
+      const sources = Array.isArray(permissions?.sources)
+        ? permissions.sources.filter((s): s is string => typeof s === "string").join(", ")
         : "?";
       const decision = decideGrokPermissionProbe(
         { kind: "ok", loaded, sources },
         task.sandbox,
       );
-      if (decision.action === "diagnostic") return [decision.text];
-      return [];
+      return [...(decision.action === "diagnostic" ? [decision.text] : []), ...mcpDiagnostics];
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const decision = decideGrokPermissionProbe({ kind: "shape_drift", message }, task.sandbox);
@@ -952,6 +988,7 @@ export function createGrokAdapter(env: NodeJS.ProcessEnv = process.env): VendorA
       "streaming-json",
       "--no-auto-update",
       "--always-approve",
+      "--trust",
       "--cwd",
       task.cwd,
     ];

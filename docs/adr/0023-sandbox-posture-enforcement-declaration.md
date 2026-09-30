@@ -11,6 +11,17 @@ Every adapter accepts the normalized posture surface (`--sandbox read-only|works
 - **`parley init` shows a disclaimer** when the user sets up a vendor whose declaration says a posture it accepts is not enforced.
 - **Docs carry the matrix** generated from the declarations (README), replacing the dead spec-§8 references.
 - grok's `workspace` declaration is set from a *measured* re-run of the above-root probe after the #278 gitdir-profile fix lands — not from assumption.
+- **Grok project trust (#408).** Every fresh/resumed grok spawn, in every
+  posture, passes `--trust`: grok 1.0.x otherwise refuses to start the
+  project-scoped parley MCP server in an untrusted task directory. The inspect
+  preflight uses the same trust flag, directory and env, and emits a non-fatal
+  `PARLEY-DIAG` when the project remains untrusted or the parley server is
+  missing. Trust also enables the delegated repo's own grok hooks,
+  instructions, skills and permission rules. Under `full` (`GROK_SANDBOX=off`),
+  grok may persist a trust entry per task directory in the operator's grok
+  trust store. These side effects are accepted; the OS sandbox declaration
+  still describes the requested posture, and trust-entry cleanup is out of
+  scope.
 
 ## Consequences
 - Users of kimi/openhands keep working defaults but are told at setup time that the sandbox guardrail is advisory there; ADR-0006's "the sandbox is the guardrail" holds only on enforcing adapters.

@@ -48,6 +48,26 @@ Source: [mcp-servers](https://docs.x.ai/build/features/mcp-servers)
 - **No `--mcp-config`-style flag.** Per-invocation routes: (1) write `.grok/config.toml` in the worktree — documented, intended; (2) `GROK_HOME=<dir>` full isolation (config/auth/sessions/skills — must provision credentials); (3) compat files `.mcp.json`, `.claude.json`, `.cursor/mcp.json`.
 - Timeout envs: Claude-compatible `MCP_TIMEOUT` (ms) checked **before** `GROK_MCP_STARTUP_TIMEOUT_SECS` — an env already exporting `MCP_TIMEOUT` for Claude leaks into Grok children.
 
+### Project folder trust (grok 1.0.x, #408)
+
+Issue #408 triage confirmed on grok 1.0.41, without a model call, that the
+adapter's project config alone leaves `grok inspect --json` reporting
+`projectTrusted: false` and MCP doctor reporting the parley server as
+"folder untrusted … not started". Passing `--trust` starts the server; this
+flag is accepted with headless `-p` even though help does not list it.
+
+Parley therefore passes `--trust` on every fresh and resumed spawn in all
+three postures, and on the inspect preflight with the child's directory and
+env. The probe checks `projectTrusted` and the parley entry in `mcpServers`;
+a mismatch produces an actionable `PARLEY-DIAG` in the task's `diag.log`.
+
+Accepted side effects (ADR-0023): trust also enables the delegated repo's own
+grok hooks, instructions, skills and permission rules. When unsandboxed
+(`full`), grok may persist a trust entry per task directory in the operator's
+grok trust store. Parley does not clean up those entries. Regression tests
+use argv and stubbed inspect/diagnostic assertions; they never read or write
+the operator's real trust store or run a real vendor CLI.
+
 ## 5. Sandbox & approvals
 
 Source: [modes-and-commands](https://docs.x.ai/build/modes-and-commands), settings reference.
@@ -112,7 +132,7 @@ Sources: shipped user guide `~/.grok/docs/user-guide/10-hooks.md` and `09-plugin
 | Scope | Path | Trusted? | Headless-usable? |
 |-------|------|----------|------------------|
 | User hooks | `~/.grok/hooks/*.json` | Always | **Yes** (verified) |
-| Project hooks | `<project>/.grok/hooks/*.json` | Folder trust (`/hooks-trust` or `--trust`) | Only if folder already trusted |
+| Project hooks | `<project>/.grok/hooks/*.json` | Folder trust (`/hooks-trust` or `--trust`) | If already trusted or invoked with `--trust` |
 | Plugin hooks | `hooks/hooks.json` inside an installed/enabled/trusted plugin | Per-plugin trust | **Yes** when installed with `--trust` (user plugins auto-trust for location; hooks still need the plugin trusted/enabled) |
 | Claude/Cursor compat | `~/.claude/settings.json`, `~/.cursor/hooks.json`, project equivalents | User always / project needs trust | Same trust rules |
 
@@ -259,5 +279,8 @@ grok plugin disable <name>         # keep files, stop loading
 6. **`{{session_id}}` HTTP-header interpolation** — free session correlation for an HTTP-transport hub.
 7. `tool_timeout_sec` default 6000s (100 min) — generous, unlike Codex's 60s; human-latency `ask_orchestrator` fine by default.
 8. **ACP vs `-p` respawn** is a real adapter design fork — Codex has no ACP equivalent (its analog is `codex app-server`/`codex mcp-server`). The channel-design ticket should decide whether adapters are "spawn per turn" or "persistent protocol process".
-9. Whether project-level MCP servers trigger a trust prompt in headless is **undocumented** — must test before relying on route (1).
+9. **Project MCP is gated on folder trust in grok 1.0.x (#408).** Pass `--trust`
+   even in headless mode; it also enables repo grok hooks, instructions, skills
+   and permission rules, and unsandboxed runs may persist folder-trust entries
+   (see §4).
 10. **Session provenance (#193):** `SessionStart` is a real deterministic hook with live `GROK_SESSION_ID`, but it **cannot** inject env into the session and does **not** expose model/effort — see §10.
