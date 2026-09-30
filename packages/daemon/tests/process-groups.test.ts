@@ -169,7 +169,8 @@ it.each([false, true])("cancel reports survivors and fix waits for emptiness (fr
   expect(fixed.resumed).toBe(fresh ? 0 : 1);
   await waitFor(() => getTask(db, fixed.id)?.state === "running");
   if (!fresh) {
-    await waitFor(() => fs.readFileSync(path.join(home, "tasks", fixed.id, "vendor.jsonl"), "utf8").includes('"type":"resumed"'));
+    const vendorLog = path.join(home, "tasks", fixed.id, "vendor.jsonl");
+    await waitFor(() => fs.existsSync(vendorLog) && fs.readFileSync(vendorLog, "utf8").includes('"type":"resumed"'));
   }
   await successor.cancel(fixed.id);
 });
