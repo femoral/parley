@@ -1,6 +1,6 @@
 {
   "name": "@useparley/daemon",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "description": "The parley daemon: engine, vendor adapters, sqlite storage, HTTP server, and MCP channel.",
   "repository": {
     "type": "git",

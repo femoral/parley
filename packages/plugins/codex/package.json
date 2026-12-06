@@ -1,6 +1,6 @@
 {
   "name": "@useparley/plugin-codex",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "private": false,
   "description": "Codex plugin that records deterministic Parley session provenance.",
   "repository": {

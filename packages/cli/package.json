@@ -1,6 +1,6 @@
 {
   "name": "@useparley/cli",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "description": "The parley command-line interface: commands, arg parsing, spawn/wait UX, and the orchestrator skills it ships.",
   "repository": {
     "type": "git",
